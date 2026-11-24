@@ -57,8 +57,10 @@ from ._execution import (
 )
 from ._postprocess import (
     _registered_rmsnorm_args,
+    _input_scaled_gain_for_autograd,
     _resolve_experts_output_postprocess_fn,
     _rmsnorm_from_registered_args,
+    InputScaledRMSNormPostprocess,
     RMSNormPostprocess,
     supports_fused_post_expert_rmsnorm,
 )
@@ -91,6 +93,7 @@ __all__ = [
     "Config",
     "Context",
     "ExecutionOptions",
+    "InputScaledRMSNormPostprocess",
     "MemoryPlan",
     "PreparedBf16Weight",
     "PreparedWeight",
@@ -1899,6 +1902,7 @@ class _Bf16Autograd(torch.autograd.Function):
         save_for_backward: bool,
         block_major_weights: bool,
         interleaved_fc13: bool,
+        input_scaled_gain_D: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run routing, fused dispatch, SwiGLU, fused combine, and reduction.
 
@@ -1922,6 +1926,10 @@ class _Bf16Autograd(torch.autograd.Function):
                 ``PreparedBf16Weight.block_major_data``.
             interleaved_fc13: Whether W13's rows are in gate/up groups of 16,
                 so the dispatch epilogue computes SwiGLU.
+            input_scaled_gain_D: Trainable ``InputScaledRMSNormPostprocess``
+                gain, passed only to give the output an autograd edge. Its
+                gradient arrives through the postprocess's nested backward,
+                so backward returns ``None`` for it.
 
         Returns:
             Local BF16 MoE output.
@@ -2279,7 +2287,9 @@ class _Bf16Autograd(torch.autograd.Function):
             Gradients matching every ``forward`` argument.
         """
         (grad_output_TD,) = grad_outputs
-        return _Bf16Autograd._backward_impl(ctx, grad_output_TD)
+        # The input-scaled gain's gradient arrives through the postprocess's
+        # nested backward; the trailing None matches its graph-edge input.
+        return (*_Bf16Autograd._backward_impl(ctx, grad_output_TD), None)
 
     @staticmethod
     def _backward_impl(  # noqa: C901 -- preserve the backward scratch and gradient ordering
@@ -4166,6 +4176,7 @@ def routed_experts(  # noqa: C901
         )
     ):
         raise RuntimeError("inference contexts do not support autograd")
+    input_scaled_gain_D = _input_scaled_gain_for_autograd(postprocess)
     save_for_backward = torch.is_grad_enabled() and any(
         tensor is not None and tensor.requires_grad
         for tensor in (
@@ -4174,6 +4185,7 @@ def routed_experts(  # noqa: C901
             w13_EFD,
             w2_EDF,
             rmsnorm_weight_D,
+            input_scaled_gain_D,
         )
     )
     if context.config.block_scaled is not None:
@@ -4237,6 +4249,7 @@ def routed_experts(  # noqa: C901
             save_for_backward,
             block_major_weights,
             interleaved_fc13,
+            input_scaled_gain_D if save_for_backward else None,
         )
     rmsnorm_args = _registered_rmsnorm_args(postprocess)
     if save_for_backward:

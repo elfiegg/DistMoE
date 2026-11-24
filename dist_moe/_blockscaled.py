@@ -67,6 +67,7 @@ from ._execution import (
     WgradPostprocessFn,
 )
 from ._postprocess import (
+    _input_scaled_gain_for_autograd,
     _ExpertsOutputPostprocess,
     _registered_rmsnorm_args,
     _resolve_experts_output_postprocess_fn,
@@ -1391,6 +1392,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
         activation_slot_id_1: torch.Tensor | None = None,
         num_moe_layers_in_slot: int | None = None,
         validate_expert_ids: bool = False,
+        input_scaled_gain_D: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with routing.
 
@@ -2035,7 +2037,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
             Gradients aligned with the forward arguments.
         """
         (grad_output_TD,) = grad_outputs
-        return _BlockScaledAutograd._backward_impl(ctx, grad_output_TD)
+        # The input-scaled gain's gradient arrives through the postprocess's
+        # nested backward; the trailing None matches its graph-edge input.
+        return (*_BlockScaledAutograd._backward_impl(ctx, grad_output_TD), None)
 
     @staticmethod
     def _backward_impl(  # noqa: C901
@@ -2906,6 +2910,11 @@ def _run_blockscaled_eager(
         intermediate_dim=w2_EDF.shape[2],
     )
 
+    input_scaled_gain_D = (
+        _input_scaled_gain_for_autograd(experts_postprocess_fn)
+        if save_for_backward
+        else None
+    )
     if not save_for_backward:
         w13_spec = _detach_blockscaled_weight_spec(w13_spec)
         w2_spec = _detach_blockscaled_weight_spec(w2_spec)
@@ -2963,6 +2972,7 @@ def _run_blockscaled_eager(
         ),
         _num_moe_layers_in_selected_slot,
         validate_expert_ids,
+        input_scaled_gain_D,
     )
 
 
