@@ -2207,7 +2207,9 @@ class ChunkedMegaBlockScaledGroupedGemmKernel(base.MegaBlockScaledGroupedGemmKer
                 alignment=16,
                 ptr_to_buffer_holding_addr=storage.tmem_holding_buf,
             )
-            if cutlass.const_expr(self.USE_SM103_ULTRA) or pred_cta0:
+            # The peer CTA's MMA warp issues no MMA and never releases scheduler
+            # slots, so it must not read the slot ring the producer overwrites.
+            if pred_cta0:
                 _gemm_mma_warp(
                     params_from_kernel(ChunkedGemmWarpParams, self),
                     self._make_mma_pipeline(dgrad, fc13_state, tmem_ptr),

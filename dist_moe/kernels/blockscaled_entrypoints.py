@@ -562,7 +562,10 @@ def kernel(  # noqa: C901
             sSFA=sSFA,
             sSFB=sSFB,
         )
-        self._mma_consumer_body(pipeline, problem, sync)
+        # The peer CTA's MMA warp issues no MMA and never releases scheduler
+        # slots, so it must not read the slot ring the producer overwrites.
+        if pred_cta0:
+            self._mma_consumer_body(pipeline, problem, sync)
     elif warp_idx in self.EPILOG_WARP_IDS:
         tmem_ptr = cute.arch.retrieve_tmem_ptr(
             self.acc_dtype,

@@ -984,16 +984,19 @@ def dispatch_bprop_kernel(  # noqa: C901
         )
         dgrad_mma = self._make_mma_pipeline(dgrad, dgrad_state, tmem_ptr)
         wgrad_mma = self._make_mma_pipeline(wgrad, wgrad_state, tmem_ptr)
-        _mega_mma_consumer_body(
-            params_from_kernel(MegaPipelineParams, self),
-            dgrad=dgrad_mma,
-            wgrad=wgrad_mma,
-            problem=problem,
-            sync=sync,
-            work_info_smem_ptr=work_info_smem_ptr,
-            cta_group=self.cta_group,
-            sf_dtype=self.sf_dtype,
-        )
+        # The peer CTA's MMA warp issues no MMA and never releases scheduler
+        # slots, so it must not read the slot ring the producer overwrites.
+        if pred_cta0:
+            _mega_mma_consumer_body(
+                params_from_kernel(MegaPipelineParams, self),
+                dgrad=dgrad_mma,
+                wgrad=wgrad_mma,
+                problem=problem,
+                sync=sync,
+                work_info_smem_ptr=work_info_smem_ptr,
+                cta_group=self.cta_group,
+                sf_dtype=self.sf_dtype,
+            )
     elif warp_idx in self.EPILOG_WARP_IDS:
         tmem_ptr = cute.arch.retrieve_tmem_ptr(
             self.acc_dtype,

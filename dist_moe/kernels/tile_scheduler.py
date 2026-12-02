@@ -1553,6 +1553,13 @@ class DynamicTileScheduler:
 
     Producers track ``cta_sync_cnt`` so the leader CTA's atomic fetch can
     pair with the ping-pong CTA-sync barrier. Consumers ignore it.
+
+    The producer rewrites a slot once ``tile_producer_mbar`` completes, and
+    only ``consumer_release_tile`` arrives on it. A consumer that does not
+    release a slot must read it before a releasing warp releases that tile:
+    the leader CTA's MMA warp does, since the epilogue waits for its commit.
+    The peer CTA's MMA warp of a 2-CTA kernel issues no MMA, so nothing
+    orders its reads; it must not run a consumer loop.
     """
 
     def __init__(
