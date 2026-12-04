@@ -240,6 +240,41 @@ def _use_staged_swiglu_fragment(
 # the 128-row/SM stage-all band. True decode stays staged everywhere.
 _STAGE_ALL_MIXED_WIDTH_MIN_ROWS_PER_SM: int = 32
 
+# MXFP8 (E4M3) prefill picks stage-all (every W13 tile, then every W2 tile) or the
+# wave schedule (W13 and W2 tiles mixed). I is intermediate_dim, D is hidden_dim.
+# Two effects decide which is faster:
+# 1. Mixing W13 and W2 tiles in one CTA costs MMA time. With no NVLink traffic
+#    (EP 1), stage-all is 3-33% faster on every I < D shape timed.
+# 2. Stage-all puts the whole combine scatter (W2 writing each output row back to
+#    its source GPU over NVLink) into its W2-only phase. When W2 does little math
+#    per written byte, the writes hit the NVLink limit and the tensor cores wait.
+# Effect 2 starts once I < remote_row_share x _NVLINK_BOUND_INTERMEDIATE_DIM, where
+# remote_row_share = (EP - 1) / EP is the share of rows sent to other GPUs. This
+# assumes uniform routing and 2-byte output rows (chunked Mega writes BF16 or
+# FP16). 5000 comes from nsys GPU metrics on GB300 (the W2-phase tensor-core use
+# of D 7168, I 2048 at EP 2 vs EP 1). Effect 1 still pays for some of the waiting
+# writes, so stage-all keeps winning down to _STAGE_ALL_SLACK_INTERMEDIATE_DIM
+# columns below that line. 2150 is fitted on 4 expert shapes at EP 1-16. Any
+# value from 1988 to 2326 gives the same picks. Minimum I for stage-all: EP 2 350,
+# EP 4 1600, EP 8 2225, EP 16 2538.
+# An I = D shape (4096) ties at EP 1-8, so I >= D keeps the wave schedule.
+# D 12288, I 3072 keeps the wave schedule at every EP: it has its own tuned wave
+# lead (_use_t6_mxfp8_prefill_lead), stage-all is not timed on it with the current
+# kernels, and on an earlier kernel stage-all was 5-16% slower at EP 8-32.
+# 5000 is measured and 2150 is fitted, both on GB300 at EP 1-16. So stage-all at
+# prefill needs compute capability 10.3 (GB300 and B300, timed on GB300 only) and
+# EP <= 16. Other GPUs and EP above 16 keep the wave schedule.
+# TODO: measure both constants on sm_100 (B200, GB200) and widen the gate, or
+# time both schedules once per shape at startup (their outputs are bitwise equal).
+# Also measure EP 32+ (D 3584, I 3072 is the only measured shape the formula sends
+# to stage-all there) and drop the EP cap if it gains. And time D 12288, I 3072 on
+# the current kernels at EP 4-16: drop its exception if stage-all wins (-14.5% at
+# EP 4 on an earlier kernel).
+_NVLINK_BOUND_INTERMEDIATE_DIM: int = 5000
+_STAGE_ALL_SLACK_INTERMEDIATE_DIM: int = 2150
+_STAGE_ALL_PREFILL_DEVICE_CAPABILITY: tuple[int, int] = (10, 3)
+_STAGE_ALL_PREFILL_MAX_WORLD_SIZE: int = 16
+
 
 def _stage_all_fc13(
     *,
@@ -249,7 +284,34 @@ def _stage_all_fc13(
     hidden_dim: int,
     intermediate_dim: int,
     mixed_weight_format: bool = False,
+    format: BlockScaledFormatSpec,
+    explicit_schedule: bool,
+    world_size: int,
+    device_capability: tuple[int, int],
 ) -> bool:
+    """Whether the chunked Mega schedule stages every W13 tile before W2.
+
+    Decode means rows < num_sms x 128, or num_sms x 32 for A8W4 with
+    hidden <= 2 x intermediate:
+
+        decode                                  -> stage-all if W13 is interleaved
+                                                   or hidden >= 2 x intermediate
+        prefill, compute capability 10.3,       -> stage-all
+          MXFP8 (E4M3), interleaved W13,
+          EP <= 16, I < D, not D 12288 / I 3072,
+          I >= (EP - 1) / EP x 5000 - 2150
+        prefill, other MXFP8 interleaved W13    -> wave
+        prefill, EP > 16                        -> wave
+        prefill, other compute capabilities     -> wave
+        prefill, explicit activation ring       -> wave
+          or lead window
+        prefill, A8W4, NVFP4 or plain W13       -> wave
+
+    A config that already sets `STAGE_ALL_FC13` wins, because the launcher calls
+    `setdefault`: the compact-rows inference config (`inference_config.py`) sets
+    it for some small batches. A8W4 is the exception: its launcher branch always
+    stores this function's result.
+    """
     # Avoid parking persistent clusters on FC2 dependencies when FC2 has a
     # large task frontier or FC13 publishes activations from its epilogue.
     narrow_stage_all = mixed_weight_format and hidden_dim <= 2 * intermediate_dim
@@ -261,12 +323,37 @@ def _stage_all_fc13(
     decode = rows < num_sms * decode_rows_per_sm
     if decode:
         return interleaved_fc13 or hidden_dim >= 2 * intermediate_dim
-    # Interleaved MXFP8-activation prefill up to a few waves gains from
-    # staging on local EP4 (contraction 32768 rows/rank -14.5%, A8W4 -10.0%), but the
-    # same schedule measured 5-16% slower against the ambient-drift control on
-    # contraction at EP8-EP32 for exactly the staged tiers, so prefill keeps the wave
-    # schedule until a scale-aware policy is measured.
-    return False
+    # Stage-all runs every W13 tile before any W2 tile, so no W2 tile waits for H2
+    # rows still being written. At prefill it wins only while its NVLink writes
+    # keep up (_NVLINK_BOUND_INTERMEDIATE_DIM).
+    # A8W4 (mixed weight format) keeps the wave schedule at prefill: stage-all
+    # loses on its square shapes past a few waves
+    # (_STAGE_ALL_MIXED_WIDTH_MIN_ROWS_PER_SM).
+    # NVFP4 keeps the wave schedule at prefill: with stage-all, its Mega prefill
+    # was 5-7% slower at EP 4, 4k-16k tokens per GPU.
+    remote_row_share = (world_size - 1) / world_size
+    min_stage_all_intermediate_dim = (
+        remote_row_share * _NVLINK_BOUND_INTERMEDIATE_DIM
+        - _STAGE_ALL_SLACK_INTERMEDIATE_DIM
+    )
+    return (
+        not explicit_schedule
+        and device_capability == _STAGE_ALL_PREFILL_DEVICE_CAPABILITY
+        and world_size <= _STAGE_ALL_PREFILL_MAX_WORLD_SIZE
+        and format is MXFP8_E4M3
+        and interleaved_fc13
+        and not mixed_weight_format
+        and intermediate_dim < hidden_dim
+        and intermediate_dim >= min_stage_all_intermediate_dim
+        and not _use_t6_mxfp8_prefill_lead(
+            format=format,
+            rows=rows,
+            num_sms=num_sms,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            interleaved_fc13=interleaved_fc13,
+        )
+    )
 
 
 def _mega_fp4_mma_atom_n(

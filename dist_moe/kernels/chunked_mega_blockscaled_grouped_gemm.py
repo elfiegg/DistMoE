@@ -1587,6 +1587,14 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
     device_tensormap_relay = (
         kernel_format.b_dtype.width < 8 or deep_fc2_prefill
     ) and not nvfp4_long_groups
+    # At prefill, an explicit activation ring or lead window keeps the wave schedule.
+    explicit_schedule = (
+        activation_ring_chunks > 0
+        or mega_global_lead is not None
+        or "GLOBAL_LEAD_CHUNKS" in config
+    )
+    world_size = symm_mem_buffer.hdl.world_size
+    device_capability = torch.cuda.get_device_capability(w13.device)
     if inference_derived_config and mixed_operand_widths:
         config["PIPELINE_LEAD_CHUNKS"] = 1
         row_wave_size = num_sms * DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
@@ -1598,6 +1606,10 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
             hidden_dim=hidden_dim,
             intermediate_dim=intermediate_dim,
             mixed_weight_format=True,
+            format=format,
+            explicit_schedule=explicit_schedule,
+            world_size=world_size,
+            device_capability=device_capability,
         )
         width_ratio = kernel_format.a_dtype.width // kernel_format.b_dtype.width
         config["STAGE_ALL_FC13"] = stage_all_fc13
@@ -1702,6 +1714,8 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         config["NUM_TILE_BUFFERS"] = 2
         if interleaved_fc13:
             config["PIPELINE_LEAD_CHUNKS"] = 8
+    # Stage-all ignores PIPELINE_LEAD_CHUNKS, so this lead reaches only calls that
+    # keep the wave schedule (`_stage_all_fc13`).
     if auto_config and _use_t6_mxfp8_prefill_lead(
         format=format,
         rows=rows,
@@ -1738,6 +1752,10 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
                 hidden_dim=hidden_dim,
                 intermediate_dim=intermediate_dim,
                 mixed_weight_format=mixed_operand_widths,
+                format=format,
+                explicit_schedule=explicit_schedule,
+                world_size=world_size,
+                device_capability=device_capability,
             ),
         )
     )
@@ -2006,9 +2024,9 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
             if default_lead > 0:
                 config["GLOBAL_LEAD_CHUNKS"] = default_lead
     if stage_all_fc13:
-        # Stage-all configs (decode) subsume any lead window; the knob
-        # targets the interleaved schedules, so drop it rather than reject a
-        # config reused across regimes.
+        # Stage-all configs subsume any lead window. The knob targets the
+        # interleaved schedules, so drop it rather than reject a config reused
+        # across regimes.
         config.pop("GLOBAL_LEAD_CHUNKS", None)
     if activation_ring_chunks > 0:
         ring_unsupported = None
@@ -2439,7 +2457,6 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
                 activation_ring_counter_size + weight_borrow_counter_size
             ),
         )
-    world_size = symm_mem_buffer.hdl.world_size
     vector_dispatch_scale_copy = _use_vector_dispatch_scale_copy(
         format=format,
         hidden_dim=hidden_dim,

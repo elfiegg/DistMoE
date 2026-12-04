@@ -1571,6 +1571,83 @@ class DistMoeConfigTest(unittest.TestCase):
                 self.assertEqual(counters.offset_bytes, 0)
                 self.assertEqual(counters.shape, (view.numel(),))
 
+    def test_stage_all_fc13_decision_table(self) -> None:
+        """`_stage_all_fc13` picks stage-all at prefill only when every guard passes.
+
+        Base row: prefill (4 x num_sms x 128 rows), MXFP8, interleaved W13, compute
+        capability 10.3, EP 16, D 7168, I 3072 -> stage-all. Each other row changes the
+        inputs it names. The two stage-all GPU tests patch this predicate to a
+        constant, so this is the only check of its guards.
+        """
+        num_sms = 152
+        decode_rows = num_sms * 128 - 1
+        base = {
+            "interleaved_fc13": True,
+            "rows": num_sms * 128 * 4,
+            "num_sms": num_sms,
+            "hidden_dim": 7168,
+            "intermediate_dim": 3072,
+            "mixed_weight_format": False,
+            "format": blockscaled_config_impl.MXFP8_E4M3,
+            "explicit_schedule": False,
+            "world_size": 16,
+            "device_capability": (10, 3),
+        }
+        cases = (
+            ("base", {}, True),
+            ("compute capability 10.0", {"device_capability": (10, 0)}, False),
+            ("EP 32", {"world_size": 32}, False),
+            (
+                "explicit activation ring or lead window",
+                {"explicit_schedule": True},
+                False,
+            ),
+            ("NVFP4", {"format": blockscaled_config_impl.NVFP4}, False),
+            ("A8W4", {"mixed_weight_format": True}, False),
+            ("plain W13", {"interleaved_fc13": False}, False),
+            ("I = D", {"intermediate_dim": 7168}, False),
+            # The EP 16 minimum I is 15/16 x 5000 - 2150 = 2537.5.
+            ("I 2538", {"intermediate_dim": 2538}, True),
+            ("I 2537", {"intermediate_dim": 2537}, False),
+            ("D 12288, I 3072", {"hidden_dim": 12288}, False),
+            ("D 12288, I 3200", {"hidden_dim": 12288, "intermediate_dim": 3200}, True),
+            (
+                "decode, compute capability 10.0, EP 32",
+                {"rows": decode_rows, "device_capability": (10, 0), "world_size": 32},
+                True,
+            ),
+            (
+                "decode, plain W13, D >= 2 I",
+                {"rows": decode_rows, "interleaved_fc13": False},
+                True,
+            ),
+            (
+                "decode, plain W13, D < 2 I",
+                {
+                    "rows": decode_rows,
+                    "interleaved_fc13": False,
+                    "hidden_dim": 4096,
+                    "intermediate_dim": 4096,
+                },
+                False,
+            ),
+            (
+                "A8W4, D <= 2 I, 31 rows per SM",
+                {"mixed_weight_format": True, "hidden_dim": 3584, "rows": num_sms * 31},
+                True,
+            ),
+            (
+                "A8W4, D <= 2 I, 32 rows per SM",
+                {"mixed_weight_format": True, "hidden_dim": 3584, "rows": num_sms * 32},
+                False,
+            ),
+        )
+        for name, change, expected in cases:
+            with self.subTest(name):
+                self.assertIs(
+                    chunked_mega_impl._stage_all_fc13(**{**base, **change}), expected
+                )
+
     def test_callback_options_require_eager_execution(self) -> None:
         """Only Python-owned execution controls leave the custom-op path."""
         registered_options = dist_moe.ExecutionOptions()
@@ -3192,6 +3269,60 @@ class DistMoeKernelTest(unittest.TestCase):
                 )
                 self.assertLess(_relative_l2(actual_TD, expected_TD), relative_l2)
                 self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
+
+    def test_mxfp8_mega_stage_all_prefill_matches_wave_schedule(self) -> None:
+        """Staging every W13 tile first gives the wave schedule's exact output at prefill rows.
+
+        The policy is forced both ways on one GPU: 8192 tokens at top-2 make 16384
+        routed rows, over a hundred M tiles of interleaved fused-SwiGLU W13. About 30%
+        of routes and all of token 0 are -1. Token 0's row must be exactly 0.
+        """
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+            num_experts=64, num_tokens=8192, block_scaled=policy
+        )
+        x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        padded_TK = (
+            torch.rand(topk_expert_ids_TK.shape, device="cuda", generator=generator)
+            < 0.3
+        )
+        padded_TK[0] = True
+        case_a = (
+            x_TD,
+            topk_expert_ids_TK.masked_fill(padded_TK, -1),
+            topk_scores_TK.masked_fill(padded_TK, 0.0),
+        )
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13_EFD, policy, inference=True, fuse_swiglu=True
+            ),
+            dist_moe.prepare_block_scaled_weight(w2_EDF, policy, inference=True),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        outputs, stage_all_kernels = [], []
+
+        def record_kernel(*args, **kwargs):
+            kernel = get_kernel(*args, **kwargs)
+            stage_all_kernels.append(kernel.STAGE_ALL_FC13)
+            return kernel
+
+        for forced in (False, True):
+            with (
+                mock.patch.object(
+                    chunked_mega_impl,
+                    "_stage_all_fc13",
+                    lambda forced=forced, **_: forced,
+                ),
+                mock.patch.object(
+                    chunked_mega_impl, "_get_chunked_kernel", record_kernel
+                ),
+                torch.no_grad(),
+            ):
+                outputs.append(dist_moe.routed_experts(*case_a, *weights, context))
+            self.assertEqual(stage_all_kernels[-1], forced)
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(outputs[1][0]).item(), 0)
 
     def test_mxfp8_mega_inference_sparse_experts_match_reference(self) -> None:
         """Mega finds the right expert after runs of empty experts.
@@ -6860,6 +6991,9 @@ class DistMoeTwoRankTest(unittest.TestCase):
 
             factor 1: 3200 rows (6.25 chunks)    cross-group lead window on
             factor 2: 6272 rows (12.25 chunks)   the same window, bit-equal output
+
+        The lead window exists only in the wave schedule, so the test forces the
+        wave schedule: on GB300, these dims at EP 2 pick stage-all (`_stage_all_fc13`).
         """
         rank = dist.get_rank()
         device = torch.device("cuda", rank)
@@ -6930,6 +7064,9 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 mock.patch.object(
                     chunked_mega_impl, "_get_chunked_kernel", record_kernel
                 ),
+                mock.patch.object(
+                    chunked_mega_impl, "_stage_all_fc13", lambda **_: False
+                ),
                 torch.no_grad(),
             ):
                 outputs.append(
@@ -6938,6 +7075,102 @@ class DistMoeTwoRankTest(unittest.TestCase):
         self.assertGreater(lead_chunks[0], 0)
         self.assertEqual(lead_chunks[-1], lead_chunks[0])
         torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+
+    @with_comms
+    def test_mxfp8_mega_stage_all_prefill_matches_wave_schedule_across_ranks(
+        self,
+    ) -> None:
+        """Across two ranks, staging every W13 tile first gives the wave schedule's exact output.
+
+        The policy is forced both ways: 12288 tokens per rank at top-2 on 8 local
+        experts (hidden 2048, intermediate 512) route prefill rows over interleaved
+        fused-SwiGLU W13, and each rank's W2 rows go back to both ranks. About 30%
+        of routes and all of token 0 are -1. Token 0's row must be exactly 0.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_tokens, hidden_dim, intermediate_dim = 12288, 2048, 512
+        num_experts, top_k = 16, 2
+        num_local_experts = num_experts // self.world_size
+        ids = (
+            torch.arange(num_tokens * top_k, device=device).view(num_tokens, top_k)
+            + rank
+        ) % num_experts
+        generator = torch.Generator(device=device).manual_seed(2000 + rank)
+        padded = torch.rand(ids.shape, device=device, generator=generator) < 0.3
+        padded[0] = True
+        torch.manual_seed(1000 + rank)
+        x = torch.randn(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+        scores = torch.rand(num_tokens, top_k, device=device).masked_fill(padded, 0.0)
+        ids = ids.masked_fill(padded, -1)
+        torch.manual_seed(0)
+        w13 = torch.randn(
+            num_experts,
+            2 * intermediate_dim,
+            hidden_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(hidden_dim**-0.5)
+        w2 = torch.randn(
+            num_experts,
+            hidden_dim,
+            intermediate_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(intermediate_dim**-0.5)
+        local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13[local_experts].contiguous(),
+                policy,
+                inference=True,
+                fuse_swiglu=True,
+            ),
+            dist_moe.prepare_block_scaled_weight(
+                w2[local_experts].contiguous(), policy, inference=True
+            ),
+        )
+        context = dist_moe.create_context(
+            group=dist.group.WORLD,
+            config=dist_moe.Config(
+                max_num_local_input_tokens=num_tokens,
+                hidden_dim=hidden_dim,
+                intermediate_dim=intermediate_dim,
+                top_k=top_k,
+                num_experts=num_experts,
+                max_moe_layers_per_activation_slot=1,
+                num_activation_slots=0,
+                inference=True,
+                block_scaled=policy,
+            ),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        outputs, stage_all_kernels = [], []
+
+        def record_kernel(*args, **kwargs):
+            kernel = get_kernel(*args, **kwargs)
+            stage_all_kernels.append(kernel.STAGE_ALL_FC13)
+            return kernel
+
+        for forced in (False, True):
+            with (
+                mock.patch.object(
+                    chunked_mega_impl,
+                    "_stage_all_fc13",
+                    lambda forced=forced, **_: forced,
+                ),
+                mock.patch.object(
+                    chunked_mega_impl, "_get_chunked_kernel", record_kernel
+                ),
+                torch.no_grad(),
+            ):
+                outputs.append(
+                    dist_moe.routed_experts(x, ids, scores, *weights, context)
+                )
+            self.assertEqual(stage_all_kernels[-1], forced)
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+        self.assertEqual(torch.count_nonzero(outputs[1][0]).item(), 0)
 
     @with_comms
     def test_mxfp8_mega_forward_and_backward_exercise_peer_paths(self) -> None:
