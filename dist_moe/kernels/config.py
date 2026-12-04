@@ -721,6 +721,29 @@ def build_grouped_gemm_configs() -> dict[str, dict[str, int]]:
     return configs
 
 
+def _decode_tile_rows(rows_per_expert: int) -> int:
+    """Return the GEMM's M tile rows for ``rows_per_expert`` routed rows per expert.
+
+    A 64-row tile has more smem stages (9 vs 4). A 128-row tile keeps a busy
+    expert in one tile. The busiest expert is estimated as the mean plus 2
+    standard deviations (about Poisson), which assumes roughly uniform routing:
+
+        rows 30 -> busiest 41 -> 64
+        rows 49 -> busiest 63 -> 64
+        rows 50 -> busiest 65 -> 128
+    """
+    # The bound sits in the measured crossover (BF16 decode). With uniform routing the
+    # 128-row tile wins from a mean of 44-48 rows per expert at D 2048, F 512, EP 4
+    # (top-8 of 256 experts), and only above 56 at EP 1 or at D 7168, F 2048. With
+    # routing recorded from Qwen3.5 it is as fast or faster from 50 in all three.
+    # TODO: pick the tile by timing the candidates at CUDA graph capture (autotune).
+    # The crossover moves with the shape and EP (above), so one fixed bound misses
+    # it for some shapes. It waits for a capture-time timing step, which dist_moe
+    # doesn't have.
+    busiest_rows = rows_per_expert + math.ceil(2 * math.sqrt(rows_per_expert))
+    return 64 if busiest_rows <= 64 else _NATIVE_FPROP_MAX_1CTA_BLOCK_M
+
+
 def derive_auto_grouped_gemm_fprop_config(
     *,
     GM: int,
@@ -743,7 +766,10 @@ def derive_auto_grouped_gemm_fprop_config(
         512,
         _align_up(m_per_group, _NATIVE_FPROP_BLOCK_M_GRANULARITY),
     )
-    if block_m > _NATIVE_FPROP_MAX_1CTA_BLOCK_M:
+    if block_m <= _NATIVE_FPROP_MAX_1CTA_BLOCK_M:
+        # Rows per expert come from the padded T: CUDA graphs fix it at capture.
+        block_m = _decode_tile_rows(m_per_group)
+    else:
         block_m = (
             _NATIVE_FPROP_MIDDLE_BLOCK_M
             if block_m <= _NATIVE_FPROP_MIDDLE_BLOCK_M
