@@ -383,6 +383,34 @@ class PreparedWeight:
         )
 
 
+@dataclasses.dataclass(frozen=True, init=False)
+class PreparedBf16Weight:
+    """Caller-owned BF16 expert weight in the block-major inference layout.
+
+    Args:
+        block_major_data: Contiguous ``[E, K / 64, N, 64]`` BF16 storage. Element
+            ``(e, n, k)`` of the row-major ``[E, N, K]`` weight sits at
+            ``block_major_data[e, k // 64, n, k % 64]``.
+    """
+
+    block_major_data: torch.Tensor
+
+    def __init__(self) -> None:
+        """Reject construction outside :func:`prepare_bf16_block_major_weight`.
+
+        Raises:
+            TypeError: Always. The factory validates the layout.
+        """
+        raise TypeError("use prepare_bf16_block_major_weight()")
+
+    @classmethod
+    def _create(cls, *, block_major_data: torch.Tensor) -> PreparedBf16Weight:
+        """Wrap block-major storage that the factory filled."""
+        prepared = object.__new__(cls)
+        object.__setattr__(prepared, "block_major_data", block_major_data)
+        return prepared
+
+
 _DEFAULT_EXECUTION_OPTIONS = ExecutionOptions()
 
 

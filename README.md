@@ -684,6 +684,30 @@ config = dataclasses.replace(
 
 See the precision-specific execution guides for the exact formula.
 
+### Block-major BF16 inference weights
+
+BF16 inference streams W13/W2 faster when each expert's `[N, K]` weight is
+stored as `[K / 64, N, 64]`. Prepare both weights once per load, pass the
+prepared pair to `routed_experts` on a BF16 inference context (see
+[Manage context lifetime](#manage-context-lifetime)), and refill the same
+storage after each weight update:
+
+```python
+# `inference_context` comes from Config(inference=True). It rejects inputs that
+# require grad, even under no_grad, so detach them.
+w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD)
+w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+with torch.no_grad():
+    y_TD = dist_moe.routed_experts(
+        x_TD.detach(), ids_TK, scores_TK.detach(), w13, w2, inference_context
+    )
+dist_moe.prepare_bf16_block_major_weight(new_w13_EFD, out=w13)  # same address
+# Or refill 8 experts at a time, so only 8 new experts need to be in memory:
+dist_moe.prepare_bf16_block_major_weight(new_w13_EFD[8:16], out=w13, out_expert_start=8)
+```
+
+See [the BF16 kernel design](docs/bf16_kernel_design.md#block-major-weights).
+
 ### Clip statistics
 
 BF16 execution can rewrite caller-owned SwiGLU counters on every forward. The
@@ -753,6 +777,7 @@ device capacity may use host backing. See [VMM host-backed scratch](docs/vmm.md)
 | [`dist_moe.MemoryPlan`](docs/memory_planner.md) / [`dist_moe.plan_memory`](docs/memory_planner.md) | Immutable memory plan and pure planning function |
 | [`dist_moe.Context`](docs/bf16_execution.md) / [`dist_moe.create_context`](docs/bf16_execution.md) | Reusable distributed runtime state and collective factory |
 | [`dist_moe.PreparedWeight`](docs/mxfp8_execution.md) / [`dist_moe.prepare_block_scaled_weight`](docs/mxfp8_execution.md) | Caller-owned block-scaled weight storage and preparation |
+| [`dist_moe.PreparedBf16Weight`](docs/bf16_kernel_design.md#block-major-weights) / [`dist_moe.prepare_bf16_block_major_weight`](docs/bf16_kernel_design.md#block-major-weights) | Caller-owned block-major BF16 inference weight and preparation |
 | [`dist_moe.routed_experts`](docs/bf16_execution.md) | BF16/MXFP8 training or BF16/MXFP8/NVFP4 inference |
 | [`dist_moe.supports_fused_post_expert_rmsnorm`](docs/postprocess.md) | Query fused RMSNorm shape/dtype support |
 

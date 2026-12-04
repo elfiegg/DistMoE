@@ -113,6 +113,9 @@ SWIGLU_CLAMP_LIMIT_DEFAULT = 7.0
 SITU_GLU_GATE_BETA_DEFAULT = 4.0
 SITU_GLU_UP_BETA_DEFAULT = 25.0
 
+# Block-major BF16 weights store K in blocks of 64 elements: one 128-byte TMA row.
+BLOCK_MAJOR_K = 64
+
 
 def canonical_swiglu_clamp(
     clamped: bool,

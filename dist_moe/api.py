@@ -52,6 +52,7 @@ from ._execution import (
     _WgradDestination,
     BlockScaledFormat,
     ExecutionOptions,
+    PreparedBf16Weight,
     PreparedWeight,
 )
 from ._postprocess import (
@@ -66,6 +67,7 @@ from .formats import (
     _NVFP4_DIM_MULTIPLE,
     _NVFP4_HIDDEN_DIM_MAX,
     _NVFP4_INTERMEDIATE_DIM_MAX,
+    BLOCK_MAJOR_K,
     block_scaled_format_constants,
     SITU_GLU_GATE_BETA_DEFAULT,
     SITU_GLU_UP_BETA_DEFAULT,
@@ -89,10 +91,12 @@ __all__ = [
     "Context",
     "ExecutionOptions",
     "MemoryPlan",
+    "PreparedBf16Weight",
     "PreparedWeight",
     "VmmConfig",
     "create_context",
     "plan_memory",
+    "prepare_bf16_block_major_weight",
     "prepare_block_scaled_weight",
     "RMSNormPostprocess",
     "routed_experts",
@@ -1891,6 +1895,7 @@ class _Bf16Autograd(torch.autograd.Function):
         context_id: str,
         options: ExecutionOptions | None,
         save_for_backward: bool,
+        block_major_weights: bool,
     ) -> torch.Tensor:
         """Run routing, fused dispatch, SwiGLU, fused combine, and reduction.
 
@@ -1910,6 +1915,8 @@ class _Bf16Autograd(torch.autograd.Function):
             context_id: Process-local execution context identifier.
             options: Optional eager execution controls.
             save_for_backward: Whether autograd can execute a matching backward.
+            block_major_weights: Whether W13/W2 are flat views of
+                ``PreparedBf16Weight.block_major_data``.
 
         Returns:
             Local BF16 MoE output.
@@ -2103,6 +2110,7 @@ class _Bf16Autograd(torch.autograd.Function):
         fused_swiglu_forward = (
             config.activation in ("swiglu", "swiglu_clamped")
             and options.swiglu_clip_stats_out_3 is None
+            and not block_major_weights
             and fprop_config is not None
             and _native_swiglu_fwd_config_is_compatible(fprop_config, w2_EDF.shape[2])
         )
@@ -2143,10 +2151,11 @@ class _Bf16Autograd(torch.autograd.Function):
                 swiglu_alpha=config.swiglu_alpha,
                 swiglu_limit=config.swiglu_limit,
                 precleared_counter_storage=dispatch_counter_storage,
+                block_major_weights=block_major_weights,
             )
-            # Clip observation and unsupported explicit presets retain the
-            # standalone activation; the native epilogue does not implement
-            # SiTU-GLU. Eligible dispatch emits both H1 and H2.
+            # Clip observation, block-major weights and unsupported explicit
+            # presets retain the standalone activation. The native epilogue does
+            # not implement SiTU-GLU. Eligible dispatch emits both H1 and H2.
             if not fused_swiglu_forward:
                 swiglu_fwd(
                     x=forward_plan.h1_offset,
@@ -2176,6 +2185,7 @@ class _Bf16Autograd(torch.autograd.Function):
                 config=combine_config,
                 estimate_recv_num_tokens=estimated_num_recv_rows,
                 precleared_counter_storage=combine_counter_storage,
+                block_major_weights=block_major_weights,
             )
             h3_MD = h3_MD.view(-1, context.hidden_dim)[
                 : num_local_input_tokens * context.top_k
@@ -2673,6 +2683,7 @@ class _Bf16Autograd(torch.autograd.Function):
             None,  # context_id
             None,  # options
             None,  # save_for_backward
+            None,  # block_major_weights
         )
 
 
@@ -2688,7 +2699,7 @@ _LIBRARY.define(
     "Tensor(b!) routing_storage, "
     "Tensor(c!) dispatch_storage, Tensor(d!) combine_storage, "
     "Tensor(e!)? swiglu_clip_stats_out_3, float swiglu_clip_limit, "
-    "bool validate_expert_ids, str context_id) "
+    "bool validate_expert_ids, bool block_major_weights, str context_id) "
     "-> Tensor"
 )
 
@@ -2718,6 +2729,7 @@ def _dist_moe_custom_op_cuda(
     swiglu_clip_stats_out_3: torch.Tensor | None,
     swiglu_clip_limit: float,
     validate_expert_ids: bool,
+    block_major_weights: bool,
     context_id: str,
 ) -> torch.Tensor:
     """Run the CUDA implementation through its autograd function.
@@ -2746,6 +2758,8 @@ def _dist_moe_custom_op_cuda(
         swiglu_clip_stats_out_3: Optional graph-visible FP32 SwiGLU counters.
         swiglu_clip_limit: Threshold for the optional clip counters.
         validate_expert_ids: Whether publication validates expert-ID bounds.
+        block_major_weights: Whether W13/W2 are flat views of
+            ``PreparedBf16Weight.block_major_data``.
         context_id: Process-local execution context identifier.
 
     Returns:
@@ -2794,6 +2808,7 @@ def _dist_moe_custom_op_cuda(
                 validate_expert_ids=validate_expert_ids,
             ),
             False,
+            block_major_weights,
         )
 
 
@@ -2822,6 +2837,7 @@ def _dist_moe_custom_op_meta(
     swiglu_clip_stats_out_3: torch.Tensor | None,
     swiglu_clip_limit: float,
     validate_expert_ids: bool,
+    block_major_weights: bool,
     context_id: str,
 ) -> torch.Tensor:
     """Describe the inference custom-op output without communication.
@@ -2949,6 +2965,7 @@ def _run_registered_bf16_forward(
             validate_expert_ids=validate_expert_ids,
         ),
         True,
+        False,
     )
     saved_tensors = kernel_ctx.saved_tensors
     if len(saved_tensors) != 18:
@@ -3947,8 +3964,8 @@ def routed_experts(  # noqa: C901
     x_TD: torch.Tensor,
     topk_expert_ids_TK: torch.Tensor,
     topk_scores_TK: torch.Tensor,
-    w13_weight: torch.Tensor | PreparedWeight,
-    w2_weight: torch.Tensor | PreparedWeight,
+    w13_weight: torch.Tensor | PreparedWeight | PreparedBf16Weight,
+    w2_weight: torch.Tensor | PreparedWeight | PreparedBf16Weight,
     context: Context,
     *,
     options: ExecutionOptions | None = None,
@@ -3969,9 +3986,11 @@ def routed_experts(  # noqa: C901
             ``[E_local, 2, F, D]``, ``[E_local, 2F, D]``, or
             ``[E_local * 2F, D]``, or a prepared MXFP8/NVFP4 operand whose
             source has one of those shapes. NVFP4 requires prepared weights
-            and an inference context.
+            and an inference context. BF16 inference also takes a
+            ``PreparedBf16Weight`` (block-major) for W13 and W2 together.
         w2_weight: Local BF16 down weight with shape ``[E_local, D, F]`` or
-            ``[E_local * D, F]``, or a matching prepared MXFP8/NVFP4 operand.
+            ``[E_local * D, F]``, or a matching prepared MXFP8/NVFP4 or
+            ``PreparedBf16Weight`` operand.
         context: Factory-created execution context for these static shapes.
         options: Per-call execution controls. ``None`` selects graph-friendly
             defaults with no callback or clip-statistics side effect.
@@ -4030,6 +4049,32 @@ def routed_experts(  # noqa: C901
         topk_scores_TK,
         context,
     )
+    block_major_weights = isinstance(w13_weight, PreparedBf16Weight) or isinstance(
+        w2_weight, PreparedBf16Weight
+    )
+    if block_major_weights:
+        if not (
+            isinstance(w13_weight, PreparedBf16Weight)
+            and isinstance(w2_weight, PreparedBf16Weight)
+        ):
+            raise TypeError(
+                "w13_weight and w2_weight must both be PreparedBf16Weight or both "
+                f"not: got {type(w13_weight).__name__} and {type(w2_weight).__name__}"
+            )
+        if context.config.block_scaled is not None or not context.config.inference:
+            raise ValueError(
+                "PreparedBf16Weight needs a BF16 inference context: "
+                f"block_scaled={context.config.block_scaled}, "
+                f"inference={context.config.inference}"
+            )
+        if options.weights_preprocess_fn is not None:
+            raise ValueError(
+                "PreparedBf16Weight cannot be combined with weights_preprocess_fn"
+            )
+        # From here on, every BF16 path (registered or eager) takes these flat
+        # views with block_major_weights=True. Only the kernels read their bytes.
+        w13_weight = _flat_block_major_view(w13_weight)
+        w2_weight = _flat_block_major_view(w2_weight)
     prepared = isinstance(w13_weight, PreparedWeight) or isinstance(
         w2_weight, PreparedWeight
     )
@@ -4152,6 +4197,7 @@ def routed_experts(  # noqa: C901
             context.context_id,
             options,
             save_for_backward,
+            block_major_weights,
         )
     rmsnorm_args = _registered_rmsnorm_args(postprocess)
     if save_for_backward:
@@ -4198,8 +4244,107 @@ def routed_experts(  # noqa: C901
         clip_stats_out_3,
         options.swiglu_clip_limit,
         options.validate_expert_ids,
+        block_major_weights,
         context.context_id,
     )
+
+
+def prepare_bf16_block_major_weight(
+    weight: torch.Tensor,
+    *,
+    out: PreparedBf16Weight | None = None,
+    out_expert_start: int | None = None,
+) -> PreparedBf16Weight:
+    """Copy a row-major BF16 expert weight into the block-major layout BF16 inference reads.
+
+    Each expert's ``[N, K]`` rows become ``[K / 64, N, 64]``, so one 64-wide K
+    tile of all rows is contiguous. With ``K = 128``::
+
+        row-major weight:   r0[0:64] r0[64:128] r1[0:64] r1[64:128] ...
+        block_major_data:   r0[0:64] r1[0:64] ... r(N-1)[0:64] r0[64:128] r1[64:128] ...
+
+    Example::
+
+        w13 = torch.randn(64, 1024, 2048, dtype=torch.bfloat16, device="cuda")  # [E, 2F, D]
+        prepared = prepare_bf16_block_major_weight(w13)
+        prepared.block_major_data.shape  # torch.Size([64, 32, 1024, 64])
+        # After a weight sync, refill the same storage (CUDA graphs keep its address):
+        prepare_bf16_block_major_weight(w13, out=prepared)  # returns `prepared`
+        # Or refill 8 experts at a time, so only 8 new experts need to be in memory:
+        prepare_bf16_block_major_weight(w13[8:16], out=prepared, out_expert_start=8)
+
+    Args:
+        weight: Contiguous BF16 expert weight ``[E, N, K]``: ``[E, 2F, D]`` for
+            W13, ``[E, D, F]`` for W2. K must be a multiple of 64. The caller
+            keeps or frees it. The result does not alias it.
+        out: A prepared weight with the same layout and device to refill in place.
+            It holds the same experts as ``weight``, or more with ``out_expert_start``.
+        out_expert_start: Refill only ``out``'s experts ``[out_expert_start,
+            out_expert_start + E)`` with ``weight``'s E experts. ``out`` may then
+            hold more experts than ``weight``. Needs ``out``.
+
+    Returns:
+        ``out`` with refilled storage, or a new prepared weight. It is valid
+        only for BF16 inference contexts. The copy issues no collectives.
+
+    Raises:
+        ValueError: If ``weight`` is not a contiguous 3-D BF16 tensor with K a
+            multiple of 64, ``out`` holds another shape or device,
+            ``out_expert_start`` puts experts outside ``out``, or
+            ``out_expert_start`` comes without ``out``.
+    """
+    if (
+        weight.ndim != 3
+        or not weight.is_contiguous()
+        or weight.dtype != torch.bfloat16
+        or weight.shape[2] % BLOCK_MAJOR_K != 0
+    ):
+        raise ValueError(
+            "prepare_bf16_block_major_weight needs a contiguous BF16 [E, N, K] "
+            f"weight with K a multiple of {BLOCK_MAJOR_K}: got shape "
+            f"{tuple(weight.shape)}, dtype {weight.dtype}, contiguous "
+            f"{weight.is_contiguous()}"
+        )
+    num_experts, num_rows, k = weight.shape
+    block_major_shape = (num_experts, k // BLOCK_MAJOR_K, num_rows, BLOCK_MAJOR_K)
+    expert_start = 0 if out_expert_start is None else out_expert_start
+    if out is None:
+        if out_expert_start is not None:
+            raise ValueError(
+                f"out_expert_start={out_expert_start} needs out, the weight to refill"
+            )
+        out = PreparedBf16Weight._create(
+            block_major_data=weight.new_empty(block_major_shape)
+        )
+    elif (
+        out.block_major_data.shape[1:] != block_major_shape[1:]
+        # Without out_expert_start, the weight refills all of out's experts.
+        or (out_expert_start is None and out.block_major_data.shape[0] != num_experts)
+        or not 0 <= expert_start <= out.block_major_data.shape[0] - num_experts
+        or out.block_major_data.dtype != weight.dtype
+        or out.block_major_data.device != weight.device
+    ):
+        raise ValueError(
+            f"out holds {out.block_major_data.dtype} shape "
+            f"{tuple(out.block_major_data.shape)} on {out.block_major_data.device}, "
+            f"but the weight needs {weight.dtype} {block_major_shape} on "
+            f"{weight.device} at out's experts "
+            f"[{expert_start}, {expert_start + num_experts}). To refill a slice of "
+            "out's experts, pass out_expert_start."
+        )
+    with torch.no_grad():
+        out.block_major_data[expert_start : expert_start + num_experts].copy_(
+            weight.view(
+                num_experts, num_rows, k // BLOCK_MAJOR_K, BLOCK_MAJOR_K
+            ).permute(0, 2, 1, 3)
+        )
+    return out
+
+
+def _flat_block_major_view(weight: PreparedBf16Weight) -> torch.Tensor:
+    """View block-major storage with the ``[E, N, K]`` shape the BF16 launchers take."""
+    num_experts, k_blocks, num_rows, block_k = weight.block_major_data.shape
+    return weight.block_major_data.view(num_experts, num_rows, k_blocks * block_k)
 
 
 def prepare_block_scaled_weight(

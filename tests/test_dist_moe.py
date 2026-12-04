@@ -1063,6 +1063,82 @@ class DistMoeConfigTest(unittest.TestCase):
                 ),
             )
 
+    def test_bf16_block_major_weight_preparation(self) -> None:
+        """The factory copies [E, N, K] into [E, K / 64, N, 64] and rejects bad input.
+
+        It refills in place: all experts, or a slice with `out_expert_start`, which
+        must give the same bytes as one full refill.
+        """
+        weight_ENK = torch.randn(3, 5, 192, dtype=torch.bfloat16)
+        prepared = dist_moe.prepare_bf16_block_major_weight(weight_ENK)
+        self.assertEqual(prepared.block_major_data.shape, (3, 3, 5, 64))
+        for expert, row, column in ((0, 0, 0), (1, 4, 70), (2, 3, 191)):
+            self.assertEqual(
+                prepared.block_major_data[expert, column // 64, row, column % 64],
+                weight_ENK[expert, row, column],
+            )
+
+        # A refill writes the same tensor object, so CUDA graphs and FSDP keep it.
+        storage = prepared.block_major_data
+        new_weight_ENK = torch.randn_like(weight_ENK)
+        refilled = dist_moe.prepare_bf16_block_major_weight(
+            new_weight_ENK, out=prepared
+        )
+        self.assertIs(refilled, prepared)
+        self.assertIs(refilled.block_major_data, storage)
+        torch.testing.assert_close(
+            storage,
+            dist_moe.prepare_bf16_block_major_weight(new_weight_ENK).block_major_data,
+            rtol=0,
+            atol=0,
+        )
+
+        # Refilling 2 experts, then 1, writes the same bytes as one full refill.
+        chunked_weight_ENK = torch.randn_like(weight_ENK)
+        for expert_start, expert_end in ((0, 2), (2, 3)):
+            dist_moe.prepare_bf16_block_major_weight(
+                chunked_weight_ENK[expert_start:expert_end],
+                out=prepared,
+                out_expert_start=expert_start,
+            )
+        prepared_at_once = dist_moe.prepare_bf16_block_major_weight(chunked_weight_ENK)
+        torch.testing.assert_close(
+            storage, prepared_at_once.block_major_data, rtol=0, atol=0
+        )
+
+        with self.assertRaisesRegex(TypeError, "prepare_bf16_block_major_weight"):
+            dist_moe.PreparedBf16Weight()
+        for bad in (
+            torch.randn(5, 192, dtype=torch.bfloat16),
+            torch.randn(3, 5, 96, dtype=torch.bfloat16),
+            torch.randn(3, 5, 192),
+            torch.randn(3, 192, 5, dtype=torch.bfloat16).transpose(1, 2),
+        ):
+            with (
+                self.subTest(shape=tuple(bad.shape), dtype=bad.dtype),
+                self.assertRaisesRegex(ValueError, "contiguous BF16"),
+            ):
+                dist_moe.prepare_bf16_block_major_weight(bad)
+        float32_out = dist_moe.PreparedBf16Weight._create(
+            block_major_data=torch.empty(3, 3, 5, 64)
+        )
+        for case, bad_weight, bad_out, out_expert_start in (
+            ("shape", torch.randn(3, 6, 192, dtype=torch.bfloat16), prepared, None),
+            ("dtype", weight_ENK, float32_out, None),
+            ("fewer experts", weight_ENK[:2], prepared, None),
+            ("past the last expert", weight_ENK[:2], prepared, 2),
+            ("negative start", weight_ENK[:2], prepared, -1),
+        ):
+            with (
+                self.subTest(case=case),
+                self.assertRaisesRegex(ValueError, "out holds"),
+            ):
+                dist_moe.prepare_bf16_block_major_weight(
+                    bad_weight, out=bad_out, out_expert_start=out_expert_start
+                )
+        with self.assertRaisesRegex(ValueError, "needs out"):
+            dist_moe.prepare_bf16_block_major_weight(weight_ENK, out_expert_start=0)
+
     def test_mxfp8_weight_preparation_supports_fake_tensor_tracing(self) -> None:
         """Fake preparation preserves exact packed shapes and backward ownership.
 
@@ -3825,17 +3901,23 @@ class DistMoeKernelTest(unittest.TestCase):
 
             return run
 
-        for inference, activation in (
-            (False, "swiglu"),
-            (True, "swiglu"),
-            (False, "situ_glu"),
-            (True, "situ_glu"),
+        for inference, activation, block_major in (
+            (False, "swiglu", False),
+            (True, "swiglu", False),
+            (False, "situ_glu", False),
+            (True, "situ_glu", False),
+            (True, "swiglu", True),
         ):
-            with self.subTest(inference=inference, activation=activation):
+            with self.subTest(
+                inference=inference, activation=activation, block_major=block_major
+            ):
                 context, case_a, case_b, w13, w2 = self._create_case(
                     inference=inference,
                     activation=activation,
                 )
+                if block_major:
+                    w13 = dist_moe.prepare_bf16_block_major_weight(w13)
+                    w2 = dist_moe.prepare_bf16_block_major_weight(w2)
                 if not inference:
                     for tensor in (case_a[0], case_a[2], w13, w2):
                         tensor.requires_grad_()
@@ -3852,6 +3934,18 @@ class DistMoeKernelTest(unittest.TestCase):
                     else torch.ops.dist_moe.bf16_forward.default
                 )
                 self.assertIn(expected_target, targets)
+                if block_major:
+                    (op_node,) = (
+                        node
+                        for node in traced.graph.nodes
+                        if node.target == expected_target
+                    )
+                    arg_names = [
+                        argument.name for argument in expected_target._schema.arguments
+                    ]
+                    self.assertIs(
+                        op_node.args[arg_names.index("block_major_weights")], True
+                    )
 
                 for x_TD, ids_TK, scores_TK in (case_a, case_b):
                     context.reset()
@@ -4039,6 +4133,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     None,
                     7.0,
                     False,
+                    False,
                     context.context_id,
                 )
 
@@ -4061,6 +4156,7 @@ class DistMoeKernelTest(unittest.TestCase):
                 *storages[1:],
                 None,
                 7.0,
+                False,
                 False,
                 context.context_id,
             )
@@ -5344,6 +5440,107 @@ class DistMoeKernelTest(unittest.TestCase):
                 expected.grad,
                 rtol=3e-2,
                 atol=3e-2,
+            )
+
+    def test_bf16_inference_block_major_weights_match_row_major(self) -> None:
+        """Prepared block-major weights give the row-major inference output exactly.
+
+        Cases:
+            the auto config at D = F = 256
+            D = 320, F = 192: a W2 N tail and three K blocks
+            every BF16 grouped-GEMM preset
+            a Python expert-output callback, which runs the eager path instead of
+                the registered operation
+        """
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case()
+        x_TD, ids_TK, _ = case_a
+        torch.manual_seed(7)
+        norm_weight_D = torch.randn(256, device="cuda", dtype=torch.bfloat16)
+
+        def eager_rms_norm(h_MD: torch.Tensor) -> torch.Tensor:
+            return F.rms_norm(
+                h_MD.float(), (h_MD.shape[-1],), norm_weight_D.float()
+            ).to(h_MD.dtype)
+
+        cases = [
+            (case_a, w13_EFD, w2_EDF, context.config, None),
+            (case_a, w13_EFD, w2_EDF, context.config, eager_rms_norm),
+            *(
+                (
+                    case_a,
+                    w13_EFD,
+                    w2_EDF,
+                    dataclasses.replace(
+                        context.config, bf16_grouped_gemm_preset=preset
+                    ),
+                    None,
+                )
+                for preset in get_args(dist_moe.Bf16GroupedGemmPreset)
+            ),
+            (
+                (
+                    torch.randn(len(x_TD), 320, device="cuda").bfloat16(),
+                    ids_TK,
+                    case_a[2],
+                ),
+                torch.randn(4, 384, 320, device="cuda", dtype=torch.bfloat16) * 0.05,
+                torch.randn(4, 320, 192, device="cuda", dtype=torch.bfloat16) * 0.07,
+                dataclasses.replace(
+                    context.config, hidden_dim=320, intermediate_dim=192
+                ),
+                None,
+            ),
+        ]
+        for (x, ids, scores), w13, w2, config, postprocess in cases:
+            with self.subTest(
+                preset=config.bf16_grouped_gemm_preset,
+                hidden_dim=config.hidden_dim,
+                eager=postprocess is not None,
+            ):
+                case_context = dist_moe.create_context(
+                    group=dist.group.WORLD, config=config
+                )
+                self.addCleanup(case_context.close)
+                options = dist_moe.ExecutionOptions(
+                    experts_output_postprocess=postprocess
+                )
+                with torch.inference_mode():
+                    row_major_TD = dist_moe.routed_experts(
+                        x, ids, scores, w13, w2, case_context, options=options
+                    )
+                    block_major_TD = dist_moe.routed_experts(
+                        x,
+                        ids,
+                        scores,
+                        dist_moe.prepare_bf16_block_major_weight(w13),
+                        dist_moe.prepare_bf16_block_major_weight(w2),
+                        case_context,
+                        options=options,
+                    )
+                case_context.close()
+                torch.testing.assert_close(block_major_TD, row_major_TD, rtol=0, atol=0)
+
+    def test_bf16_block_major_weights_reject_unsupported_calls(self) -> None:
+        """Prepared BF16 weights need both operands, a BF16 inference context and no weight callback."""
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case()
+        prepared_w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD)
+        prepared_w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+        with self.assertRaisesRegex(TypeError, "both be PreparedBf16Weight"):
+            dist_moe.routed_experts(*case_a, prepared_w13, w2_EDF, context)
+        with self.assertRaisesRegex(ValueError, "weights_preprocess_fn"):
+            dist_moe.routed_experts(
+                *case_a,
+                prepared_w13,
+                prepared_w2,
+                context,
+                options=dist_moe.ExecutionOptions(
+                    weights_preprocess_fn=lambda weight: weight
+                ),
+            )
+        training_context, training_case, _, _, _ = self._create_case(inference=False)
+        with self.assertRaisesRegex(ValueError, "BF16 inference context"):
+            dist_moe.routed_experts(
+                *training_case, prepared_w13, prepared_w2, training_context
             )
 
     def test_two_saved_layers_match_reference_without_recompute(self) -> None:
