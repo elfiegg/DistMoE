@@ -642,6 +642,34 @@ class DistMoeConfigTest(unittest.TestCase):
         self.assertIsNotNone(narrowed)
         self.assertEqual(narrowed["BLOCK_SIZE_N"], 128)
 
+    def test_decode_routing_gate_needs_resident_ctas(self) -> None:
+        """Decode routing runs only if every CTA fits on the GPU at once.
+
+        Its cooperative launch can hang otherwise. Expert counts that are not a
+        power of two are fine.
+        """
+        cases = (
+            (1, 19000, 256, False),  # 149 CTAs > 148 SMs, under the routes bound
+            (4, 64, 896, True),  # 896 experts, not a power of two
+        )
+        with mock.patch.object(
+            routing_metadata_impl, "num_sms_per_device", return_value=148
+        ):
+            for world_size, num_tokens, num_experts, expected in cases:
+                with self.subTest(world_size=world_size, num_tokens=num_tokens):
+                    self.assertIs(
+                        routing_metadata_impl._can_use_decode_routing(
+                            use_low_latency=True,
+                            expert_id_offset=None,
+                            generate_bwd_gather_ptrs=False,
+                            world_size=world_size,
+                            num_tokens=num_tokens,
+                            topk=8,
+                            num_experts=num_experts,
+                        ),
+                        expected,
+                    )
+
     def test_mega_bprop_rejects_swap_ab_paged_scale_rows(self) -> None:
         """Mega DGRAD+WGRAD rejects SWAP_AB tiles with paged row scales.
 
@@ -6192,6 +6220,102 @@ class DistMoeTwoRankTest(unittest.TestCase):
         )
         self.assertCountEqual(seen_wgrads, ["w2", "w13"])
         self.assertEqual(len(preprocess_calls), 4)
+
+    @with_comms
+    def test_bf16_decode_routing_matches_general_routing(self) -> None:
+        """Chunked decode routing gives the general routing path's exact output.
+
+        BF16 inference on 384 experts (192 per rank, not a power of two) at 8192,
+        2048 and 8 route slots per rank, i.e. eight, two and one decode routing
+        CTAs per source rank. Largest first: each smaller call reuses pointer
+        tables that a larger call filled, and decode routing clears only the rows
+        the smaller call can fill. About 30% of routes are -1, and rank 1 sends
+        only -1 routes at 256 tokens. Each output must be bitwise equal to
+        the same call with decode routing disabled, and the decode path must have
+        run. No other test reaches these expert counts or more than 1024 slots.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim = 384, 8, 256, 256
+        num_local_experts = num_experts // self.world_size
+        config = dist_moe.Config(
+            max_num_local_input_tokens=1024,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            inference=True,
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(7)
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+        decode_routing = mock.Mock(wraps=routing_metadata_impl._decode_dispatch_routing)
+        try:
+            for num_tokens in (1024, 256, 1):
+                generator.manual_seed(100 * num_tokens + rank)
+                x = torch.randn(
+                    num_tokens, hidden_dim, device=device, generator=generator
+                ).bfloat16()
+                ids = (
+                    torch.rand(
+                        num_tokens, num_experts, device=device, generator=generator
+                    )
+                    .topk(top_k, dim=1)
+                    .indices
+                )
+                scores = torch.rand(
+                    num_tokens, top_k, device=device, generator=generator
+                ).softmax(dim=-1)
+                padded = torch.rand(ids.shape, device=device, generator=generator) < 0.3
+                if rank == 1 and num_tokens == 256:
+                    padded.fill_(True)
+                ids = ids.masked_fill(padded, -1)
+                scores = scores.masked_fill(padded, 0.0)
+                with torch.inference_mode():
+                    decode_routing.reset_mock()
+                    with mock.patch.object(
+                        routing_metadata_impl,
+                        "_decode_dispatch_routing",
+                        decode_routing,
+                    ):
+                        decoded = dist_moe.routed_experts(
+                            x, ids, scores, w13, w2, context
+                        )
+                    self.assertEqual(decode_routing.call_count, 1)
+                    with mock.patch.object(
+                        routing_metadata_impl,
+                        "_can_use_decode_routing",
+                        return_value=False,
+                    ):
+                        general = dist_moe.routed_experts(
+                            x, ids, scores, w13, w2, context
+                        )
+                torch.testing.assert_close(decoded, general, rtol=0, atol=0)
+        finally:
+            context.close()
 
     @with_comms
     def test_nvfp4_inference_exercises_peer_paths(self) -> None:
