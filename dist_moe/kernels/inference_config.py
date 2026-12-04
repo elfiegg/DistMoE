@@ -12,6 +12,7 @@ import math
 
 import torch
 
+from .._routing_metadata import _is_power_of_two
 from .blockscaled_config import (
     blockscaled_mega_decode_config,
     blockscaled_staged_decode_config,
@@ -211,6 +212,15 @@ def _blockscaled_inference_config(  # noqa: C901 -- retain the source policy as 
                 or routing_capacity % multiple == 0
             ):
                 return narrowed
+        # Mega pads each expert's rows to `routing_multiple`, and routing raises unless
+        # it is a power of two (`_normalize_m_multiple_of`). So skip a tile such as 224
+        # rows. With no config left, the call uses the default config. This check sits
+        # below the narrowing step, so a narrowed 128-row NVFP4 config still returns.
+        # TODO: the routing kernels pad with cdiv, so `_normalize_m_multiple_of` could
+        # accept any positive multiple, and Mega could keep its 96, 160, 192 and 224-row
+        # tiles instead of the default config. Waits for Mega GPU tests at those tiles.
+        if mega and not _is_power_of_two(routing_multiple):
+            continue
         return resolved
     return None
 

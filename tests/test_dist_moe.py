@@ -16,6 +16,7 @@ from unittest import mock
 
 import dist_moe
 import dist_moe._blockscaled as blockscaled_impl
+import dist_moe._routing_metadata as routing_metadata_impl
 import dist_moe.api as api_impl
 import pytest
 import torch
@@ -59,10 +60,12 @@ from dist_moe.formats import (
     SITU_GLU_UP_BETA_DEFAULT,
 )
 from dist_moe.kernels import (
+    blockscaled_config as blockscaled_config_impl,
     config as grouped_gemm_config_impl,
     dist_grouped_gemm as dist_grouped_gemm_impl,
     grouped_gemm as grouped_gemm_impl,
     grouped_gemm_kernel as grouped_gemm_kernel_impl,
+    inference_config as inference_config_impl,
     mega_blockscaled_grouped_gemm as mega_impl,
 )
 from dist_moe.kernels.triton import swiglu as swiglu_impl
@@ -576,6 +579,67 @@ class DistMoeConfigTest(unittest.TestCase):
                 )
                 self.assertEqual(launch_multiple, expected_launch)
                 self.assertEqual(expected_routing % launch_multiple, 0)
+
+    def test_mega_inference_skips_token_tiles_routing_rejects(self) -> None:
+        """The inference policy never picks a Mega tile that routing rejects.
+
+        Mega pads each expert's rows to its routing multiple, usually its token tile.
+        Routing raises unless that multiple is a power of two.
+        `test_blockscaled_routing_multiple_matches_scale_page_layout` checks
+        `_routing_m_multiple` on fixed configs. This test runs the policy, which picks
+        the tile from the token count and the routing capacity. It passes if routing's
+        own check accepts the MXFP8 pick and the NVFP4 pick keeps its 128-row tile.
+
+        MXFP8, 224 local experts, top-16, 2048 tokens: 147 tokens per expert,
+        routing capacity 1,076,992 rows (224 * 4808).
+
+            first pass, no capacity:  160-row tile, doesn't divide capacity  skipped
+            second pass:              224-row tile, not a power of two       skipped
+            no config left:           default config, 128-row multiple       passes
+
+        NVFP4, 8 local experts, top-2, 520 tokens: 130 tokens per expert, routing
+        capacity 38,400 rows. The policy narrows the 160-row tile to 128 rows, so
+        the power-of-two skip must not drop it.
+
+            first pass, no capacity:  160-row tile, narrowed to 128 rows     kept
+        """
+        config = inference_config_impl._blockscaled_inference_config(
+            format=blockscaled_config_impl.MXFP8_E4M3,
+            num_tokens=2048,
+            topk=16,
+            num_local_experts=224,
+            hidden_dim=3584,
+            intermediate_dim=3072,
+            num_sms=148,
+            routing_capacity=1_076_992,
+            mega=True,
+            interleaved_fc13=True,
+        )
+        compute = blockscaled_impl._ComputeDispatch(
+            config=config,
+            blockscaled=blockscaled_impl._BlockscaledConfig(
+                format=_KernelBlockScaledFormat.MXFP8_E4M3, mega=True
+            ),
+        )
+        # Routing's own check: raises "m_multiple_of must be a positive power of two".
+        routing_metadata_impl._normalize_m_multiple_of(
+            blockscaled_impl._routing_m_multiple(compute, inference_mode=True)
+        )
+
+        narrowed = inference_config_impl._blockscaled_inference_config(
+            format=blockscaled_config_impl.NVFP4,
+            num_tokens=520,
+            topk=2,
+            num_local_experts=8,
+            hidden_dim=7168,
+            intermediate_dim=2048,
+            num_sms=148,
+            routing_capacity=38_400,
+            mega=True,
+            interleaved_fc13=True,
+        )
+        self.assertIsNotNone(narrowed)
+        self.assertEqual(narrowed["BLOCK_SIZE_N"], 128)
 
     def test_mega_bprop_rejects_swap_ab_paged_scale_rows(self) -> None:
         """Mega DGRAD+WGRAD rejects SWAP_AB tiles with paged row scales.
