@@ -2752,6 +2752,9 @@ def _run_blockscaled_eager(
         raise ValueError(
             "pre-quantized weight tuples cannot be combined with weights_preprocess_fn"
         )
+    # Inference (save_for_backward False) runs no backward: nothing accumulates
+    # into .grad, so the weights need not require grad.
+    inplace_wgrad_accum = inplace_wgrad_accum and save_for_backward
     w13_native = w13_spec.w_native
     w2_native = w2_spec.w_native
 

@@ -3429,6 +3429,33 @@ class DistMoeKernelTest(unittest.TestCase):
                         )
                 self._assert_planner_reset(context.activation_buffer)
 
+    def test_inference_callback_ignores_inplace_wgrad_accum(self) -> None:
+        """Inference with a callback runs with `inplace_wgrad_accum=True`.
+
+        The callback sends the call to the eager path. Integrations may keep
+        `inplace_wgrad_accum=True` in inference, where the weights don't need
+        grad and nothing runs backward. Passes if the output equals the same
+        call with the option off, bitwise, for BF16 and MXFP8.
+        """
+        for block_scaled in (None, dist_moe.BlockScaledConfig()):
+            with self.subTest(block_scaled=block_scaled is not None):
+                context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+                    inference=True, block_scaled=block_scaled
+                )
+                outputs = []
+                for inplace_wgrad_accum in (False, True):
+                    options = dist_moe.ExecutionOptions(
+                        inplace_wgrad_accum=inplace_wgrad_accum,
+                        experts_output_postprocess=lambda h3_MD: h3_MD * 0.5,
+                    )
+                    with torch.no_grad():
+                        outputs.append(
+                            dist_moe.routed_experts(
+                                *case_a, w13_EFD, w2_EDF, context, options=options
+                            )
+                        )
+                torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
+
     def test_bf16_modes_are_visible_to_non_strict_tracing(self) -> None:
         """Trace BF16 training and inference through their registered ops."""
 
