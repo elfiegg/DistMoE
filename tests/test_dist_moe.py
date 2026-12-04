@@ -3063,6 +3063,7 @@ class DistMoeKernelTest(unittest.TestCase):
 
         Dynamic and prepared weights must also produce bitwise-identical
         outputs, proving that preparation changes ownership rather than math.
+        One route and all of token 0 are -1, with expert-ID validation on.
         """
         for pipeline in ("staged", "mega"):
             with self.subTest(pipeline=pipeline):
@@ -3075,6 +3076,10 @@ class DistMoeKernelTest(unittest.TestCase):
                     block_scaled=policy,
                 )
                 x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+                topk_expert_ids_TK = topk_expert_ids_TK.clone()
+                topk_expert_ids_TK[0] = -1
+                topk_expert_ids_TK[1, 1] = -1
+                topk_scores_TK = topk_scores_TK.masked_fill(topk_expert_ids_TK < 0, 0.0)
                 expected_TD = _reference_moe(
                     x_TD,
                     topk_expert_ids_TK,
@@ -3111,7 +3116,11 @@ class DistMoeKernelTest(unittest.TestCase):
                                 w13_operand,
                                 w2_operand,
                                 context,
+                                options=dist_moe.ExecutionOptions(
+                                    validate_expert_ids=True
+                                ),
                             )
+                        self.assertEqual(torch.count_nonzero(actual_TD[0]).item(), 0)
                         _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
                             policy.format,
                             "fwd",
@@ -7070,10 +7079,10 @@ class DistMoeTwoRankTest(unittest.TestCase):
         self.assertCountEqual(seen_wgrads, ["w2", "w13"])
         self.assertEqual(len(preprocess_calls), 4)
 
-    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
-    @with_comms
-    def test_bf16_inference_pdl_graph_matches_non_pdl(self) -> None:
-        """PDL-launched BF16 inference replays bitwise equal to launches without PDL.
+    def _run_inference_pdl_graph_check(  # noqa: C901
+        self, block_scaled: dist_moe.BlockScaledConfig | None = None
+    ) -> None:
+        """PDL-launched inference replays bitwise equal to launches without PDL.
 
         Two ranks capture the same four-layer CUDA graph with and without PDL,
         with non-PDL fill, copy and elementwise nodes between layers. Both graphs
@@ -7084,7 +7093,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
         Each replay must match the non-PDL replay exactly. A token with only -1
         routes must come out as exactly 0.5 * x: each layer returns 0, and
         (0 + x) * 0.5 is exact. The PDL capture must launch Triton kernels and
-        CuTe GEMMs with PDL, the plain one none. A kernel launched with PDL but
+        BF16 CuTe GEMMs with PDL, the plain one none. A kernel launched with PDL but
         without its wait fails here. Eager calls usually do not expose it.
         """
         rank = dist.get_rank()
@@ -7106,6 +7115,7 @@ class DistMoeTwoRankTest(unittest.TestCase):
             max_moe_layers_per_activation_slot=1,
             device_scratch_capacity_factor=float(self.world_size),
             inference=True,
+            block_scaled=block_scaled,
         )
         context = dist_moe.create_context(group=dist.group.WORLD, config=config)
         generator = torch.Generator(device=device).manual_seed(11)
@@ -7131,6 +7141,15 @@ class DistMoeTwoRankTest(unittest.TestCase):
             .mul_(intermediate_dim**-0.5)
             .bfloat16()
         )
+        if block_scaled is not None:
+            # Fused SwiGLU needs Mega; staged takes plain W13.
+            w13 = dist_moe.prepare_block_scaled_weight(
+                w13,
+                block_scaled,
+                inference=True,
+                fuse_swiglu=block_scaled.pipeline == "mega",
+            )
+            w2 = dist_moe.prepare_block_scaled_weight(w2, block_scaled, inference=True)
 
         pdl_enabled = pdl_impl.pdl_enabled
         get_kernel = dist_grouped_gemm_impl._get_dist_kernel
@@ -7183,8 +7202,11 @@ class DistMoeTwoRankTest(unittest.TestCase):
             )
             self.assertNotIn(True, plain_triton + plain_gemm)
             self.assertIn(True, pdl_triton)
-            self.assertTrue(pdl_gemm)
-            self.assertTrue(all(pdl_gemm))
+            # Block-scaled CuTe kernels launch without PDL (TODO in
+            # _blockscaled.py) and don't use the BF16 GEMMs.
+            if block_scaled is None:
+                self.assertTrue(pdl_gemm)
+                self.assertTrue(all(pdl_gemm))
             mismatched_steps = 0
             for step in range(6):
                 generator.manual_seed(100 * step + rank)
@@ -7223,6 +7245,46 @@ class DistMoeTwoRankTest(unittest.TestCase):
             self.assertEqual(mismatched_steps, 0)
         finally:
             context.close()
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_bf16_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """PDL-launched BF16 inference replays bitwise equal to launches without PDL."""
+        self._run_inference_pdl_graph_check()
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_mxfp8_mega_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """MXFP8 Mega inference (fused SwiGLU): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(dist_moe.BlockScaledConfig(pipeline="mega"))
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_mxfp8_staged_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """MXFP8 staged inference (plain W13): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(
+            dist_moe.BlockScaledConfig(pipeline="staged")
+        )
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_nvfp4_staged_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """NVFP4 staged inference (plain W13): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(
+            dist_moe.BlockScaledConfig(
+                format=dist_moe.BlockScaledFormat.NVFP4, pipeline="staged"
+            )
+        )
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_nvfp4_mega_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """NVFP4 Mega inference (fused SwiGLU): PDL replay matches non-PDL bitwise."""
+        self._run_inference_pdl_graph_check(
+            dist_moe.BlockScaledConfig(
+                format=dist_moe.BlockScaledFormat.NVFP4, pipeline="mega"
+            )
+        )
 
     @with_comms
     def test_bf16_decode_routing_matches_general_routing(self) -> None:

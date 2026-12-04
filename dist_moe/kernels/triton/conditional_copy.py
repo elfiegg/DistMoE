@@ -131,42 +131,27 @@ def _validate_routing_publication(
         raise ValueError("routing publication tensors must be on the input device")
 
 
-def copy_routing(
-    *,
-    expert_ids: torch.Tensor,
-    routing: torch.Tensor,
-    routing_token_count_1: torch.Tensor,
-    num_experts: int,
-    validate_expert_ids: bool,
-) -> None:
-    """Publish inference routing metadata with native stream semantics."""
-    _validate_routing_publication(
-        expert_ids=expert_ids,
-        routing=routing,
-        routing_token_count_1=routing_token_count_1,
-        device=expert_ids.device,
-    )
-    if validate_expert_ids:
-        valid = (expert_ids >= -1) & (expert_ids < num_experts)
-        torch._assert_async(
-            torch.all(valid),
-            "DistMoE expert ID is outside [-1, num_experts)",
-        )
-    routing.copy_(expert_ids)
-    routing_token_count_1.fill_(expert_ids.shape[0])
-
-
 def copy_routing_and_dispatch(
     *,
-    x: torch.Tensor,
-    dispatch: torch.Tensor,
+    x: torch.Tensor | None,
+    dispatch: torch.Tensor | None,
     expert_ids: torch.Tensor,
     routing: torch.Tensor,
     routing_token_count_1: torch.Tensor,
     num_experts: int,
     validate_expert_ids: bool,
 ) -> None:
-    """Publish actual T, routing IDs, and dense dispatch input in one launch."""
+    """Publish actual T, routing IDs, and dense dispatch input in one launch.
+
+    With ``x=None`` and ``dispatch=None``, it publishes only T and the routing IDs.
+    """
+    if (x is None) != (dispatch is None):
+        raise ValueError(
+            f"x and dispatch must both be tensors or both be None: x={x is not None}, "
+            f"dispatch={dispatch is not None}"
+        )
+    if x is None:
+        x = dispatch = routing.new_empty((0, 0), dtype=torch.bfloat16)
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise TypeError("x must have dtype float16, bfloat16, or float32")
     if x.ndim != 2:

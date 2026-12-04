@@ -34,7 +34,6 @@ from .kernels.triton.conditional_copy import (
     conditional_copy_activations,
     copy_activation_to_dispatch,
     copy_dispatch_to_activation,
-    copy_routing,
     copy_routing_and_dispatch,
     zero_out_padded_rows_,
 )
@@ -45,7 +44,6 @@ __all__ = [
     "conditional_copy_activations",
     "copy_activation_to_dispatch",
     "copy_dispatch_to_activation",
-    "copy_routing",
     "copy_routing_and_dispatch",
     "get_flat_tid",
     "reduce_from_topk",

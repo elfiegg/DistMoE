@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Programmatic dependent launch (PDL) for the BF16 inference kernel chain.
+"""Programmatic dependent launch (PDL) for the BF16 and block-scaled inference chains.
 
 With PDL a kernel is scheduled while its predecessor finishes. Every PDL-capable
 kernel (Triton ``PDL``, CuTe ``use_pdl``) waits (``griddepcontrol.wait``) before
@@ -21,7 +21,7 @@ A launch sets ``launch_pdl`` only for a kernel compiled with its wait.
 
 ``DIST_MOE_DISABLE_PDL=1`` turns PDL off for every launch (to time with and
 without PDL, or to rule out a race). A missing wait usually shows up only under CUDA-graph replay.
-``test_bf16_inference_pdl_graph_matches_non_pdl`` checks it.
+The ``*_inference_pdl_graph_matches_non_pdl`` tests check it.
 
 BF16 inference launches with PDL only for calls of up to
 ``BF16_PDL_MAX_TOKENS_PER_GPU`` tokens per GPU. Larger calls launch without it.

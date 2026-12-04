@@ -344,6 +344,13 @@ specialization.
    transforms each route first; `dist_moe.RMSNormPostprocess` fuses route-wise RMSNorm,
    weighting, and reduction in its own kernel.
 
+In inference the registered op launches this chain with programmatic dependent
+launch (`kernels/pdl.py`), as the BF16 op does: the PDL-capable Triton kernels
+(routing publish, EP barriers, routing, `scale_and_sum`) wait for their
+predecessor before their first global read or write and overlap its tail. The
+CuTe kernels (activation quantization, Mega) launch without PDL. Data order is
+unchanged.
+
 Training quantizes after peer gather. Source-side quantization would not remove
 the column-oriented WGRAD work: the expert rank still needs scales grouped
 along received-row order, which is known only after routing and padding.

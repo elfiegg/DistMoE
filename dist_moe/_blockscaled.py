@@ -81,7 +81,6 @@ from ._triton_ops import (
     conditional_copy_activations,
     copy_activation_to_dispatch,
     copy_dispatch_to_activation,
-    copy_routing,
     copy_routing_and_dispatch,
     reduce_from_topk,
     symmetric_memory_barrier,
@@ -1549,7 +1548,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
         dispatch_buffer = comm_buffer.dispatch
         combine_buffer = comm_buffer.combine
 
-        # Copy expert_ids to routing buffer (always int16; copy_ casts).
+        # Publish expert_ids to the routing buffer (always int16: the store casts).
         local_rank = dist.get_rank(comm_group)
         local_routing_buffer = _routing_ids_view(
             routing_buffer,
@@ -1565,7 +1564,9 @@ class _BlockScaledAutograd(torch.autograd.Function):
             assert x_TD.ndim == 2
             dispatch_stride_bytes = None
             if inference_mode or blockscaled_dispatch:
-                copy_routing(
+                copy_routing_and_dispatch(
+                    x=None,
+                    dispatch=None,
                     expert_ids=topk_expert_ids_TK,
                     routing=local_routing_buffer,
                     routing_token_count_1=routing_token_count_1,
@@ -3607,22 +3608,32 @@ def _block_scaled_forward_op(
         topk_scores_TK=topk_scores_TK,
         inference_mode=context.config.inference,
     )
-    output_TD = _run_async_forward(
-        kernel_ctx,
-        x_TD,
-        topk_expert_ids_TK,
-        topk_scores_TK,
-        w13_EFD,
-        w2_EDF,
-        prepared,
-        context,
-        postprocess,
-        activation_slot_id_1,
-        num_moe_layers_in_slot,
-        save_for_backward,
-        validate_expert_ids,
-        interleaved_fc13,
-    )
+    # Registered-op inference launches its kernel chain with PDL (kernels/pdl.py),
+    # as the BF16 op does. The PDL-capable Triton kernels overlap their launch.
+    # TODO: the CuTe activation-quant and Mega kernels launch without PDL. Adding
+    # use_pdl, as the BF16 GEMMs have, would hide two more launch gaps at decode
+    # (not measured). It waits because each is a kernel change: each kernel needs
+    # its wait before its first global access, plus the tests and evidence that
+    # CONTRIBUTING.md "Kernel changes" asks for.
+    from .kernels.pdl import pdl_launches
+
+    with pdl_launches(context.config.inference):
+        output_TD = _run_async_forward(
+            kernel_ctx,
+            x_TD,
+            topk_expert_ids_TK,
+            topk_scores_TK,
+            w13_EFD,
+            w2_EDF,
+            prepared,
+            context,
+            postprocess,
+            activation_slot_id_1,
+            num_moe_layers_in_slot,
+            save_for_backward,
+            validate_expert_ids,
+            interleaved_fc13,
+        )
     if not save_for_backward:
         return output_TD, _block_scaled_forward_metadata(
             x_TD,
