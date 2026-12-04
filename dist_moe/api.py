@@ -3347,6 +3347,7 @@ def _run_bf16_registered_backward(
         x_TD=grad_output_TD,
         topk_expert_ids_TK=topk_expert_ids_TK,
         topk_scores_TK=topk_scores_TK,
+        inference_mode=False,
     )
     (
         x_offset,

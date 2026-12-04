@@ -778,7 +778,7 @@ def _resolve_experts_output_postprocess_fn(
     x_TD: torch.Tensor,
     topk_expert_ids_TK: torch.Tensor,
     topk_scores_TK: torch.Tensor,
-    inference_mode: bool = False,
+    inference_mode: bool,
     zero_out_padded_callback_inputs: bool = False,
 ) -> _ResolvedExpertsPostprocess:
     """Resolve the public postprocess value to straight-line execution hooks.

@@ -3571,6 +3571,7 @@ def _block_scaled_forward_op(
         x_TD=x_TD,
         topk_expert_ids_TK=topk_expert_ids_TK,
         topk_scores_TK=topk_scores_TK,
+        inference_mode=context.config.inference,
     )
     output_TD = _run_async_forward(
         kernel_ctx,
@@ -3781,6 +3782,7 @@ def _run_block_scaled_registered_backward(
         x_TD=grad_output_TD,
         topk_expert_ids_TK=topk_expert_ids_TK,
         topk_scores_TK=topk_scores_TK,
+        inference_mode=False,
     )
     weights: list[torch.Tensor | None] = list(state[_BACKWARD_WEIGHT_STATE])
     if kernel_format not in FP4_FORMATS:
