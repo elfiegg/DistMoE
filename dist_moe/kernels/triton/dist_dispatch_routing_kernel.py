@@ -16,6 +16,7 @@ entry points, buffer bookkeeping, and validation live in
 import triton
 import triton.language as tl
 
+from ..pdl import pdl_wait_then_release
 from .comm_utils import (
     get_flat_tid,
     sync_threads,
@@ -82,7 +83,9 @@ def _triton_clear_decode_routing_state(
     COPY_EXPERT_IDS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     COUNTER_STRIDE: tl.constexpr,
+    PDL: tl.constexpr,
 ):
+    pdl_wait_then_release(PDL)
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if COPY_EXPERT_IDS:
         token_offsets = offsets // topk
@@ -176,23 +179,32 @@ def _triton_decode_dispatch_routing(
     BLOCK_WORLD_SIZE: tl.constexpr,
     num_chunks,
     COUNTER_STRIDE: tl.constexpr,
+    PDL: tl.constexpr,
+    LOAD_EXPERT_IDS_FIRST: tl.constexpr,
 ):
+    pdl_wait_then_release(PDL)
     # One CTA per (source rank, chunk of BLOCK_SLOTS route slots).
     pid = tl.program_id(0)
     source_rank = pid // num_chunks
     chunk = pid % num_chunks
-    _trap_if_peer_token_counts_differ(
-        routing_buffer_ptrs,
-        num_tokens,
-        world_size,
-        BLOCK_WORLD_SIZE,
-    )
+    # The launch picks where the peer token-count check runs: here, or after the
+    # source rank's expert-ID load (LOAD_EXPERT_IDS_FIRST) so the two peer reads
+    # overlap. Either way it runs before any use of the IDs.
+    if not LOAD_EXPERT_IDS_FIRST:
+        _trap_if_peer_token_counts_differ(
+            routing_buffer_ptrs,
+            num_tokens,
+            world_size,
+            BLOCK_WORLD_SIZE,
+        )
     slot_offsets = chunk * BLOCK_SLOTS + tl.arange(0, BLOCK_SLOTS)
     valid_slots = slot_offsets < num_tokens * topk
 
-    routing_buffer_ptrs = routing_buffer_ptrs.to(tl.pointer_type(tl.uint64))
+    # When the IDs load before the check, this rank's count bounds the load and the
+    # routing buffers are symmetric, so a mismatched peer can't make it fault.
     routing_buffer_addr = (
-        tl.load(routing_buffer_ptrs + source_rank) + routing_header_size_bytes
+        tl.load(routing_buffer_ptrs.to(tl.pointer_type(tl.uint64)) + source_rank)
+        + routing_header_size_bytes
     )
     routing_buffer_ptr = routing_buffer_addr.to(tl.pointer_type(tl.int16))
     expert_ids = tl.load(
@@ -200,6 +212,13 @@ def _triton_decode_dispatch_routing(
         mask=valid_slots,
         other=-1,
     ).to(tl.int32)
+    if LOAD_EXPERT_IDS_FIRST:
+        _trap_if_peer_token_counts_differ(
+            routing_buffer_ptrs,
+            num_tokens,
+            world_size,
+            BLOCK_WORLD_SIZE,
+        )
     valid_experts = valid_slots & (expert_ids >= 0) & (expert_ids < num_experts)
     expert_slots = tl.atomic_add(
         expert_counters_ptr + expert_ids * COUNTER_STRIDE,

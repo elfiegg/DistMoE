@@ -21,6 +21,7 @@ from ._buffers import (
     SymmetricMemoryBuffer,
 )
 from .kernels.config import num_sms_per_device
+from .kernels.pdl import pdl_launch_kwargs
 from .kernels.triton.dist_dispatch_routing_kernel import (
     _triton_clear_decode_routing_state,
     _triton_decode_dispatch_routing,
@@ -54,7 +55,8 @@ _DECODE_ROUTING_MAX_EXPERTS = 1024
 _DECODE_ROUTING_CLEAR_BLOCK_SIZE = 256
 _DECODE_COUNTER_WORKSPACE_COUNT = 2
 # Decode-sized routing calls: up to this many route slots (tokens x top-k) per rank,
-# which is 512 tokens per GPU at top-8, the largest decode size timed.
+# which is 512 tokens per GPU at top-8, the largest decode size timed. It also gates
+# the routing kernel's expert-ID load order (`LOAD_EXPERT_IDS_FIRST`).
 _DECODE_SIZED_MAX_ROUTE_SLOTS = 4096
 # Fused decode routing does one atomic add per route on one int32 counter per expert.
 # Packed, 256 counters fill 1 KiB. With 256 experts at EP 4, top-8 and 4096 tokens per
@@ -668,6 +670,7 @@ def _clear_prepared_decode_routing(
         COPY_EXPERT_IDS=copy_expert_ids,
         BLOCK_SIZE=_DECODE_ROUTING_CLEAR_BLOCK_SIZE,
         COUNTER_STRIDE=prepared.counter_stride,
+        **pdl_launch_kwargs(),
     )
 
 
@@ -715,8 +718,16 @@ def launch_prepared_decode_routing(
         BLOCK_WORLD_SIZE=triton.next_power_of_2(prepared.world_size),
         num_chunks=num_chunks,
         COUNTER_STRIDE=prepared.counter_stride,
+        # Loading the source rank's expert IDs before the token-count check makes
+        # decode 1-3% faster. It also slows the BF16 dispatch GEMM after this kernel, up
+        # to 2% of the layer at 2048-4096 tokens per GPU. So only decode-sized calls
+        # load them first.
+        # TODO: timed at EP 4 only. Re-time this order at EP 8/16, where each rank
+        # receives more peer rows per call.
+        LOAD_EXPERT_IDS_FIRST=num_slots <= _DECODE_SIZED_MAX_ROUTE_SLOTS,
         num_warps=max(1, min(block_slots // 32, _DECODE_ROUTING_MAX_WARPS)),
         launch_cooperative_grid=True,
+        **pdl_launch_kwargs(),
     )
     return prepared.output
 

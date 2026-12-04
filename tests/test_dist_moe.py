@@ -9,6 +9,7 @@
 import dataclasses
 import datetime
 import tempfile
+import threading
 import unittest
 from functools import partial, wraps
 from typing import Any, Callable, Literal
@@ -18,6 +19,7 @@ import dist_moe
 import dist_moe._blockscaled as blockscaled_impl
 import dist_moe._routing_metadata as routing_metadata_impl
 import dist_moe.api as api_impl
+import dist_moe.kernels.pdl as pdl_impl
 import pytest
 import torch
 import torch.distributed as dist
@@ -70,6 +72,7 @@ from dist_moe.kernels import (
     mega_blockscaled_grouped_gemm as mega_impl,
 )
 from dist_moe.kernels.triton import swiglu as swiglu_impl
+from dist_moe.kernels.triton.broadcast_n_reduction import scale_and_sum
 from torch._higher_order_ops.effects import has_effects
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.device_mesh import init_device_mesh
@@ -435,6 +438,42 @@ class DistMoeConfigTest(unittest.TestCase):
                         self.assertEqual(
                             launch.call_args.kwargs["SITU_GLU_UP_BETA"], expected[1]
                         )
+
+    def test_pdl_launches_is_per_thread_and_restored(self) -> None:
+        """`pdl_launches` nests, is per thread, and restores after an exception.
+
+        It obeys the kill switch:
+        DIST_MOE_DISABLE_PDL unset:  pdl_launches(True) -> PDL on
+        DIST_MOE_DISABLE_PDL=1:      pdl_launches(True) -> PDL off
+        """
+        for pdl_disabled in (False, True):
+            enabled = not pdl_disabled
+            with (
+                self.subTest(pdl_disabled=pdl_disabled),
+                # pdl_launches reads _PDL_DISABLED at call time.
+                mock.patch.object(pdl_impl, "_PDL_DISABLED", pdl_disabled),
+            ):
+                self.assertFalse(pdl_impl.pdl_enabled())
+                with pdl_impl.pdl_launches(True):
+                    self.assertEqual(
+                        pdl_impl.pdl_launch_kwargs(),
+                        {"PDL": enabled, "launch_pdl": enabled},
+                    )
+                    with pdl_impl.pdl_launches(False):
+                        self.assertFalse(pdl_impl.pdl_enabled())
+                    self.assertEqual(pdl_impl.pdl_enabled(), enabled)
+                    other_thread = []
+                    thread = threading.Thread(
+                        target=lambda results: results.append(pdl_impl.pdl_enabled()),
+                        args=(other_thread,),
+                    )
+                    thread.start()
+                    thread.join()
+                    self.assertEqual(other_thread, [False])
+                with self.assertRaises(RuntimeError):
+                    with pdl_impl.pdl_launches(True):
+                        raise RuntimeError
+                self.assertFalse(pdl_impl.pdl_enabled())
 
     def test_resource_owner_types_are_factory_only(self) -> None:
         """Factory-owned resource types reject incomplete construction."""
@@ -1752,6 +1791,51 @@ class DistMoeBufferTest(unittest.TestCase):
 @unittest.skipUnless(_is_blackwell(), "Blackwell CUDA device required")
 class DistMoeKernelTest(unittest.TestCase):
     """Numerical tests for CuTe grouped GEMM and distributed MoE."""
+
+    def test_scale_and_sum_no_copy_matches_copy(self) -> None:
+        """The no-copy top-k sum gives the copying call's exact bits.
+
+        top-8, D 2048, BF16 output, 40% inactive routes with NaN rows and scores
+        top-2, D 256, FP32 output, every route valid: a load order that changes
+            the compiler's FMA pairing can move FP32 sums by 1 ulp here
+        """
+        generator = torch.Generator(device="cuda").manual_seed(5)
+        # (tokens, top-k, hidden, inactive fraction, output dtype)
+        cases = (
+            (1, 8, 2048, 0.4, None),
+            (64, 8, 2048, 0.4, None),
+            (128, 8, 2048, 0.4, None),
+            (128, 2, 256, 0.0, torch.float32),
+        )
+        for num_tokens, top_k, hidden_dim, inactive_fraction, output_dtype in cases:
+            x = torch.randn(
+                num_tokens, top_k, hidden_dim, device="cuda", generator=generator
+            ).bfloat16()
+            scale = torch.rand(num_tokens, top_k, device="cuda", generator=generator)
+            expert_ids = torch.randint(
+                0, 256, (num_tokens, top_k), device="cuda", generator=generator
+            )
+            inactive = (
+                torch.rand(num_tokens, top_k, device="cuda", generator=generator)
+                < inactive_fraction
+            )
+            expert_ids[inactive] = -1
+            x[inactive] = float("nan")
+            scale[inactive] = float("nan")
+
+            outputs = [
+                scale_and_sum(
+                    x,
+                    scale,
+                    expert_ids=expert_ids,
+                    return_copy=with_copy,
+                    output_dtype=output_dtype,
+                )[0]
+                for with_copy in (True, False)
+            ]
+            with self.subTest(num_tokens=num_tokens, top_k=top_k):
+                self.assertTrue(torch.isfinite(outputs[0]).all())
+                torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
 
     def _run_fake_residual_chain(
         self,
@@ -6220,6 +6304,160 @@ class DistMoeTwoRankTest(unittest.TestCase):
         )
         self.assertCountEqual(seen_wgrads, ["w2", "w13"])
         self.assertEqual(len(preprocess_calls), 4)
+
+    @unittest.skipIf(pdl_impl._PDL_DISABLED, "DIST_MOE_DISABLE_PDL=1 turns PDL off")
+    @with_comms
+    def test_bf16_inference_pdl_graph_matches_non_pdl(self) -> None:
+        """PDL-launched BF16 inference replays bitwise equal to launches without PDL.
+
+        Two ranks capture the same four-layer CUDA graph with and without PDL,
+        with non-PDL fill, copy and elementwise nodes between layers. Both graphs
+        then replay 6 steps of new routing:
+            every step: about 30% inactive routes, and token 0 has only -1 routes
+            steps 0 and 3: rank 1 sends only -1 routes
+            step 5: every rank sends only -1 routes
+        Each replay must match the non-PDL replay exactly. A token with only -1
+        routes must come out as exactly 0.5 * x: each layer returns 0, and
+        (0 + x) * 0.5 is exact. The PDL capture must launch Triton kernels and
+        CuTe GEMMs with PDL, the plain one none. A kernel launched with PDL but
+        without its wait fails here. Eager calls usually do not expose it.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim, num_tokens = (
+            8,
+            4,
+            1024,
+            512,
+            64,
+        )
+        num_local_experts = num_experts // self.world_size
+        config = dist_moe.Config(
+            max_num_local_input_tokens=num_tokens,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            inference=True,
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(11)
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+
+        pdl_enabled = pdl_impl.pdl_enabled
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+
+        def capture(pdl: bool):
+            x = torch.zeros(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+            ids = torch.full((num_tokens, top_k), -1, device=device, dtype=torch.int64)
+            scores = torch.zeros(num_tokens, top_k, device=device)
+            # Triton launches read pdl_enabled() through pdl_launch_kwargs().
+            # The CuTe GEMMs get use_pdl from _get_dist_kernel.
+            triton_pdl, gemm_pdl = [], []
+
+            def record_pdl_enabled():
+                triton_pdl.append(pdl_enabled())
+                return triton_pdl[-1]
+
+            def record_kernel(*args, **kwargs):
+                kernel = get_kernel(*args, **kwargs)
+                gemm_pdl.append(kernel.use_pdl)
+                return kernel
+
+            with (
+                # pdl_launches reads _PDL_DISABLED at call time.
+                mock.patch.object(pdl_impl, "_PDL_DISABLED", not pdl),
+                mock.patch.object(pdl_impl, "pdl_enabled", record_pdl_enabled),
+                mock.patch.object(
+                    dist_grouped_gemm_impl, "_get_dist_kernel", record_kernel
+                ),
+                torch.no_grad(),
+            ):
+                dist_moe.routed_experts(x, ids, scores, w13, w2, context)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    hidden = x
+                    for _ in range(4):
+                        scratch = torch.empty_like(hidden)
+                        scratch.fill_(1.0)
+                        hidden = dist_moe.routed_experts(
+                            hidden, ids, scores, w13, w2, context
+                        )
+                        hidden = (hidden.clone() + x) * 0.5
+                        scratch.zero_()
+            return graph, (x, ids, scores), hidden, triton_pdl, gemm_pdl
+
+        try:
+            pdl_graph, pdl_inputs, pdl_out, pdl_triton, pdl_gemm = capture(pdl=True)
+            plain_graph, plain_inputs, plain_out, plain_triton, plain_gemm = capture(
+                pdl=False
+            )
+            self.assertNotIn(True, plain_triton + plain_gemm)
+            self.assertIn(True, pdl_triton)
+            self.assertTrue(pdl_gemm)
+            self.assertTrue(all(pdl_gemm))
+            mismatched_steps = 0
+            for step in range(6):
+                generator.manual_seed(100 * step + rank)
+                x = torch.randn(
+                    num_tokens, hidden_dim, device=device, generator=generator
+                ).bfloat16()
+                ids = torch.rand(
+                    num_tokens, num_experts, device=device, generator=generator
+                ).argsort(dim=1)[:, :top_k]
+                scores = torch.rand(
+                    num_tokens, top_k, device=device, generator=generator
+                )
+                inactive = (
+                    torch.rand(num_tokens, top_k, device=device, generator=generator)
+                    < 0.3
+                )
+                inactive[0] = True
+                if (rank == 1 and step % 3 == 0) or step == 5:
+                    inactive.fill_(True)
+                ids = ids.masked_fill(inactive, -1)
+                scores = scores.masked_fill(inactive, 0.0)
+                for static in (pdl_inputs, plain_inputs):
+                    for target, value in zip(static, (x, ids, scores)):
+                        target.copy_(value)
+                plain_graph.replay()
+                pdl_graph.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                # Both ranks replay every step before asserting, so a mismatch
+                # fails instead of leaving the peer waiting in its next replay.
+                padded_tokens = inactive.all(dim=1)
+                mismatched_steps += not (
+                    torch.equal(pdl_out, plain_out)
+                    and torch.equal(pdl_out[padded_tokens], x[padded_tokens] * 0.5)
+                )
+            self.assertEqual(mismatched_steps, 0)
+        finally:
+            context.close()
 
     @with_comms
     def test_bf16_decode_routing_matches_general_routing(self) -> None:

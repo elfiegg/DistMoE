@@ -54,6 +54,7 @@ from ...formats import (
     SWIGLU_CLAMP_LIMIT_DEFAULT,
 )
 from .._environment import is_blackwell_gpu, num_sms_per_device
+from ..pdl import pdl_launch_kwargs, pdl_wait_then_release
 from .fp_math import sigmoid
 from .repr_utils import make_dtype_repr
 from .situ_glu import _situ_glu_bwd_gate, _situ_glu_bwd_up, _situ_glu_fwd
@@ -127,6 +128,7 @@ def _triton_swiglu_fwd(  # noqa: C901
     SITU_GLU: tl.constexpr,
     SITU_GLU_GATE_BETA: tl.constexpr,
     SITU_GLU_UP_BETA: tl.constexpr,
+    PDL: tl.constexpr,
 ):
     """Unified Triton kernel for SwiGLU forward pass with persistent kernel design.
 
@@ -140,6 +142,7 @@ def _triton_swiglu_fwd(  # noqa: C901
     When activation_buffer_ptr is not None, uses activation_buffer mode with pointer chasing.
     In activation_buffer mode, xy_offset_ptr and z_offset_ptr contain explicit byte offsets.
     """
+    pdl_wait_then_release(PDL)
     # Load conditional execution value (check happens after pointer setup)
     cond_val = 1  # Default: execute
     if conditional_execution_ptr is not None:
@@ -498,6 +501,7 @@ def swiglu_fwd(
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
+            **pdl_launch_kwargs(),
         )
 
         return z_offset
@@ -569,6 +573,7 @@ def swiglu_fwd(
             SITU_GLU=situ_glu,
             SITU_GLU_GATE_BETA=situ_glu_gate_beta,
             SITU_GLU_UP_BETA=situ_glu_up_beta,
+            **pdl_launch_kwargs(),
         )
 
         return z
