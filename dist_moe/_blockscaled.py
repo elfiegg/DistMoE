@@ -106,7 +106,10 @@ from .kernels.blockscaled_quantize import (
     _quantize_nvfp4_per_token,
     quantize_block_scaled,
 )
-from .kernels.config import BLOCKSCALED_DISPATCH_DIM_ALIGNMENT
+from .kernels.config import (
+    BLOCKSCALED_DISPATCH_DIM_ALIGNMENT,
+    DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF,
+)
 from .kernels.inference_config import _inference_routing_multiple
 
 if TYPE_CHECKING:
@@ -1630,6 +1633,38 @@ class _BlockScaledAutograd(torch.autograd.Function):
             blockscaled_cfg=blockscaled_cfg,
         )
 
+        capacity_rows = model_config.max_recv_tokens
+        if inference_mode and blockscaled_cfg.mega:
+            # Descriptor and tile allocation is 128-aligned. Routing's logical
+            # padded-row overflow bound is unchanged.
+            alignment = DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
+            capacity_rows = (capacity_rows + alignment - 1) // alignment * alignment
+        # Routing zeroes Mega's counters (decode routing in its clear launch, general
+        # routing with a memset), so Mega skips its own memset. With device tensor
+        # maps Mega keeps its own clearing: precleared counters switch it to
+        # in-kernel descriptor preparation, which is slower.
+        # Read the flag as the launcher does: bool(config.pop(..., True)).
+        host_tensormaps = config is not None and not config.get(
+            "USE_DEVICE_TENSORMAPS", True
+        )
+        mega_counters = None
+        if static_inference_storage and host_tensormaps:
+            from .kernels.chunked_mega_blockscaled_grouped_gemm import (
+                _static_counters_view,
+            )
+
+            # TODO: zero only the counters this call's T can touch, as BF16 does.
+            # Each counter segment (input done, activation done, pipeline) is sized
+            # from capacity_rows and touched as a prefix: it needs a bound per
+            # segment.
+            mega_counters = _static_counters_view(
+                activation_buffer.buffer,
+                rows=capacity_rows,
+                groups=local_expert_count,
+                hidden_dim=hidden_dim,
+                format=_kernel_format(blockscaled_cfg.format),
+            )
+
         with record_function("moe_dispatch_routing"):
             routing = dist_dispatch_routing(
                 tokens=x_TD,
@@ -1645,8 +1680,11 @@ class _BlockScaledAutograd(torch.autograd.Function):
                 use_low_latency=inference_mode,
                 max_num_recv_tokens=model_config.max_recv_tokens,
                 pointer_capacity_multiple_of=(
-                    128 if inference_mode and blockscaled_cfg.mega else 1
+                    DEFAULT_BLOCKSCALED_GROUPED_GEMM_M_MULTIPLE_OF
+                    if inference_mode and blockscaled_cfg.mega
+                    else 1
                 ),
+                counter_workspaces=() if mega_counters is None else (mega_counters,),
             )
 
             num_tokens_per_local_expert_E = routing.num_tokens_per_local_experts
@@ -1716,11 +1754,6 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         and forward_plan.blockscaled is not None
                     )
                     blockscaled_forward_plan = forward_plan.blockscaled
-                capacity_rows = model_config.max_recv_tokens
-                if inference_mode and blockscaled_cfg.mega:
-                    # Descriptor/tile allocation is 128-aligned; routing's
-                    # logical padded-row overflow bound remains unchanged.
-                    capacity_rows = (capacity_rows + 127) // 128 * 128
                 if blockscaled_cfg.mega:
                     mega_result = (
                         dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_dispatch_combine(
@@ -1768,6 +1801,7 @@ class _BlockScaledAutograd(torch.autograd.Function):
                                 if static_inference_storage
                                 else None
                             ),
+                            counter_storage=mega_counters,
                             activation_offsets=(
                                 None
                                 if blockscaled_forward_plan is None

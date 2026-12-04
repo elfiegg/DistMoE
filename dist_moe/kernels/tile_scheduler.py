@@ -1168,7 +1168,7 @@ class ChunkedMegaProblemVisitor:
             self.group_idx = Int32(self.G)
 
     @cute.jit
-    def _seek_valid_slot(self) -> None:  # noqa: C901
+    def _seek_valid_slot(self, tile_idx: Int32) -> None:  # noqa: C901
         if cutlass.const_expr(self.GLOBAL_LEAD_CHUNKS > 0):
             self._seek_valid_slot_global()
             return
@@ -1181,6 +1181,12 @@ class ChunkedMegaProblemVisitor:
                 num_slots += Int32(self.LEAD_CHUNKS)
             if self.lead_chunk_idx >= num_slots:
                 self._advance_group()
+                # Rows on N (SWAP_MN) and one N cluster make a group's tiles
+                # m_tiles x ceil(rows / BLOCK_SIZE_N), the count the skip sums.
+                if cutlass.const_expr(
+                    self.STAGE_ALL_FC13 and self.SWAP_MN and self.NUM_N_CLUSTERS == 1
+                ):
+                    self._skip_whole_groups(tile_idx)
             else:
                 linear_chunk_idx = self.lead_chunk_idx
                 if cutlass.const_expr(not self.STAGE_ALL_FC13):
@@ -1288,6 +1294,51 @@ class ChunkedMegaProblemVisitor:
                     self._advance_slot()
 
     @cute.jit
+    def _skip_whole_groups(self, tile_idx: Int32) -> None:
+        """Run `_skip_finished_groups` on this visitor's tile counts and four prefixes.
+
+        The problem's last group is never skipped, so `_advance_group` still switches
+        FC13 to FC2. Call it at a group start. Every lane must call it.
+        """
+        m_tiles = (Int32(2) * self.N + Int32(self.BLOCK_SIZE_M - 1)) // Int32(
+            self.BLOCK_SIZE_M
+        )
+        if self.problem_idx == Int32(1):
+            fc2_block_m: cutlass.Constexpr[int] = (
+                self.BLOCK_SIZE_M * self.FC2_TILES_PER_ITEM
+            )
+            m_tiles = (self.K + Int32(fc2_block_m - 1)) // Int32(fc2_block_m)
+
+        def group_tiles_and_deltas(rows):
+            deltas = self._advance_group_prefixes(
+                rows, Int32(0), Int32(0), Int32(0), Int32(0)
+            )
+            # Chunks hold whole token tiles, so a group has m_tiles x its token tiles.
+            return m_tiles * deltas[2], deltas
+
+        prefixes = (
+            self.chunk_prefix,
+            self.split_prefix,
+            self.group_tile_prefix,
+            self.scale_split_prefix,
+        )
+        self.group_idx, self.tile_start, prefixes = _skip_finished_groups(
+            self.split_sizes,
+            self.G,
+            self.group_idx,
+            self.tile_start,
+            tile_idx,
+            prefixes,
+            group_tiles_and_deltas,
+        )
+        (
+            self.chunk_prefix,
+            self.split_prefix,
+            self.group_tile_prefix,
+            self.scale_split_prefix,
+        ) = prefixes
+
+    @cute.jit
     def _advance_problem_to_contain(self, tile_idx: Int32) -> None:
         while (
             self.initialized == Int32(0) or tile_idx >= self.tile_end
@@ -1297,7 +1348,7 @@ class ChunkedMegaProblemVisitor:
             else:
                 self.tile_start = self.tile_end
                 self._advance_slot()
-            self._seek_valid_slot()
+            self._seek_valid_slot(tile_idx)
 
     @cute.jit
     def get_work(self, tile_idx: Int32) -> ChunkedMegaWorkTileInfo:
@@ -2112,6 +2163,63 @@ if TYPE_CHECKING:
         scheduler: MegaStaticScheduler,
     ) -> TileScheduler:
         return scheduler
+
+
+@cute.jit
+def _warp_inclusive_sum(value: Int32) -> Int32:
+    """Inclusive prefix sum of `value` over the warp's lanes. Every lane must call it."""
+    lane = cute.arch.lane_idx()
+    for step in cutlass.range_constexpr(5):
+        # shfl.up reads lane - offset and needs clamp 0 (the lowest lane). CuTe DSL
+        # before 4.7 defaults the clamp to 31, so every lane would read its own value.
+        other = cute.arch.shuffle_sync_up(value, 1 << step, mask_and_clamp=0)
+        if lane >= Int32(1 << step):
+            value += other
+    return value
+
+
+@cute.jit
+def _skip_finished_groups(
+    split_sizes: cute.Tensor,
+    G: cutlass.Constexpr[int],
+    group_idx: Int32,
+    tile_start: Int32,
+    tile_idx: Int32,
+    prefixes: tuple,
+    group_tiles_and_deltas,
+):
+    """Jump over the groups that end at or before `tile_idx`, 32 per warp step.
+
+    `group_tiles_and_deltas(rows)` gives a group's tile count and how much each of
+    `prefixes` grows past it. Returns `group_idx`, `tile_start` and `prefixes` where
+    stepping group by group would leave them. Never skips group G - 1. Every lane
+    of the warp must call it with the same inputs.
+
+    Example: G = 64, `tile_idx` in group 40, `group_idx` = 0: two steps, returns 40.
+    """
+    lane = cute.arch.lane_idx()
+    more = cutlass.Boolean(True)
+    while more:
+        group = group_idx + lane
+        in_problem = group < Int32(G - 1)
+        rows = Int32(0)
+        if in_problem:
+            rows = Int32(split_sizes[group])
+        group_tiles, deltas = group_tiles_and_deltas(rows)
+        end = tile_start + _warp_inclusive_sum(group_tiles)
+        count = cute.arch.popc(
+            cute.arch.vote_ballot_sync(in_problem and end <= tile_idx)
+        )
+        if count > Int32(0):
+            last = count - Int32(1)
+            prefixes = tuple(
+                prefix + cute.arch.shuffle_sync(_warp_inclusive_sum(delta), last)
+                for prefix, delta in zip(prefixes, deltas)
+            )
+            tile_start = cute.arch.shuffle_sync(end, last)
+            group_idx += count
+        more = count == Int32(32)
+    return group_idx, tile_start, prefixes
 
 
 @cute.jit

@@ -1544,6 +1544,33 @@ class DistMoeConfigTest(unittest.TestCase):
                 self.assertIsNotNone(device_plan.inference_operand_bytes)
                 self.assertGreater(device_plan.inference_operand_bytes, 0)
 
+    def test_static_mega_counters_lead_every_layout(self) -> None:
+        """The static Mega counters view starts at byte 0 for every token-tile
+        layout, so routing can zero it before Mega picks its tile.
+
+        Checks 32-, 64-compact- and 256-row tiles: `counters` starts at byte 0 with
+        the view's size. CPU check: `bind()` needs CUDA.
+        """
+        storage = torch.empty(1 << 20, dtype=torch.uint8)
+        formats = (blockscaled_config_impl.MXFP8_E4M3, blockscaled_config_impl.NVFP4)
+        cases = ((32, False), (64, True), (256, False))
+        for fmt, (block_n, compact) in (
+            (block_format, case) for block_format in formats for case in cases
+        ):
+            with self.subTest(format=fmt, block_n=block_n, compact=compact):
+                shape = {"rows": 1024, "groups": 8, "hidden_dim": 256, "format": fmt}
+                view = chunked_mega_impl._static_counters_view(storage, **shape)
+                layout = chunked_mega_impl._chunked_mega_operand_layout(
+                    **shape,
+                    intermediate_dim=256,
+                    config={"BLOCK_SIZE_N": block_n, "COMPACT_DECODE_ROWS": compact},
+                    num_sms=148,
+                    interleaved_fc13=True,
+                )
+                counters = next(r for r in layout.regions if r.name == "counters")
+                self.assertEqual(counters.offset_bytes, 0)
+                self.assertEqual(counters.shape, (view.numel(),))
+
     def test_callback_options_require_eager_execution(self) -> None:
         """Only Python-owned execution controls leave the custom-op path."""
         registered_options = dist_moe.ExecutionOptions()
@@ -3156,6 +3183,60 @@ class DistMoeKernelTest(unittest.TestCase):
                 )
                 self.assertLess(_relative_l2(actual_TD, expected_TD), relative_l2)
                 self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
+
+    def test_mxfp8_mega_inference_sparse_experts_match_reference(self) -> None:
+        """Mega finds the right expert after runs of empty experts.
+
+        Rows only in experts 0, 5, 6, 40 and 63 of 64. Fused-SwiGLU weights select the
+        decode schedule. Empty experts 7-39 take two 32-wide skip steps, and the last
+        expert has rows. Two routes and all of token 7 are -1. Token 7's row must be
+        exactly 0. Within MXFP8 tolerance of the dense reference.
+        """
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+            num_experts=64, num_tokens=40, block_scaled=policy
+        )
+        x_TD, _, topk_scores_TK = case_a
+        used = torch.tensor([0, 5, 6, 40, 63], device="cuda")
+        topk_expert_ids_TK = used[(torch.arange(40)[:, None] + torch.arange(2)) % 5]
+        topk_expert_ids_TK[3, 1] = -1
+        topk_expert_ids_TK[7] = -1
+        topk_scores_TK = topk_scores_TK.masked_fill(topk_expert_ids_TK < 0, 0.0)
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13_EFD, policy, inference=True, fuse_swiglu=True
+            ),
+            dist_moe.prepare_block_scaled_weight(w2_EDF, policy, inference=True),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        kernels = []
+
+        def record_kernel(*args, **kwargs):
+            kernels.append(get_kernel(*args, **kwargs))
+            return kernels[-1]
+
+        with (
+            mock.patch.object(chunked_mega_impl, "_get_chunked_kernel", record_kernel),
+            torch.no_grad(),
+        ):
+            actual_TD = dist_moe.routed_experts(
+                x_TD, topk_expert_ids_TK, topk_scores_TK, *weights, context
+            )
+        # The skip compiles only into stage-all, swapped, one-N-cluster kernels.
+        self.assertEqual(
+            {
+                (kernel.STAGE_ALL_FC13, kernel.SWAP_AB, kernel.num_n_clusters)
+                for kernel in kernels
+            },
+            {(True, True, 1)},
+        )
+        expected_TD = _reference_moe(
+            x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF
+        )
+        _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(policy.format, "fwd")
+        self.assertLess(_relative_l2(actual_TD, expected_TD), relative_l2)
+        self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
+        self.assertEqual(torch.count_nonzero(actual_TD[7]).item(), 0)
 
     def test_mxfp8_inference_accepts_rmsnorm_weight(self) -> None:
         """Registered MXFP8 inference with a weighted RMSNorm matches eager bitwise."""
