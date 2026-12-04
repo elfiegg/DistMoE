@@ -3067,10 +3067,22 @@ def _fake_registered_bf16_forward(
     del rmsnorm_eps, rmsnorm_output_dtype, rmsnorm_require_bitwise
     del rmsnorm_gain_center, rmsnorm_use_kahan, activation_slot_id_1
     del num_moe_layers_in_slot, validate_expert_ids
+    from dist_moe._routing_metadata import _routing_ptrs_capacity
+
     context = _get_context(context_id)
     num_local_experts = w13_EFD.shape[0]
     world_size = context.config.num_experts // num_local_experts
-    pointer_count = context.config.num_experts * x_TD.shape[0]
+    if context.memory_plan is None:
+        raise RuntimeError(f"BF16 context {context_id} has no memory plan")
+    # Same arguments as the real forward's `dist_dispatch_routing` call.
+    pointer_count = _routing_ptrs_capacity(
+        world_size=world_size,
+        num_tokens=x_TD.shape[0],
+        topk=topk_expert_ids_TK.shape[1],
+        num_local_experts=num_local_experts,
+        m_multiple_of=0,
+        max_num_recv_tokens=context.memory_plan.total_scratch_capacity_rows,
+    )
     new_integer_tensor = topk_expert_ids_TK.new_empty
     state_tensors = [
         new_integer_tensor((num_local_experts,), dtype=torch.int32),

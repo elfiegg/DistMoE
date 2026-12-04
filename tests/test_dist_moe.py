@@ -1946,6 +1946,111 @@ class DistMoeKernelTest(unittest.TestCase):
         )
         torch.testing.assert_close(actual_scale_inv, expected_scale_inv, rtol=0, atol=0)
 
+    def test_decode_routing_clear_stays_inside_pointer_tables(self) -> None:
+        """The decode clear zeroes the rows a call can fill and nothing else.
+
+        Each pointer table is a view into a longer sentinel-filled row, so a
+        store past the table shows up as a changed sentinel. A table longer than
+        the call's worst case keeps its tail; a table shorter than it, as a
+        receive ceiling below the worst case allocates, is zeroed in full and
+        the clear stops at its end. Equality is exact.
+        """
+        world_size, num_tokens, topk, num_experts, m_multiple_of = 2, 4, 8, 16, 16
+        required = routing_metadata_impl._routing_ptrs_size(
+            world_size=world_size,
+            num_tokens=num_tokens,
+            topk=topk,
+            num_local_experts=num_experts // world_size,
+            m_multiple_of=m_multiple_of,
+        )
+        sentinel = -7
+        for table_rows in (required // 2, required + 64):
+            with self.subTest(table_rows=table_rows, required=required):
+                backing = torch.full(
+                    (2, table_rows + required),
+                    sentinel,
+                    dtype=torch.int64,
+                    device="cuda",
+                )
+                prepared = routing_metadata_impl._allocate_prepared_decode_routing(
+                    routing_buffer=mock.Mock(),
+                    dispatch_buffer=mock.Mock(),
+                    combine_buffer=mock.Mock(),
+                    device=backing.device,
+                    local_rank=0,
+                    world_size=world_size,
+                    num_tokens=num_tokens,
+                    topk=topk,
+                    num_experts=num_experts,
+                    dispatch_stride_bytes=0,
+                    scatter_stride_bytes=0,
+                    m_multiple_of=m_multiple_of,
+                    max_num_recv_tokens=None,
+                )
+                prepared = dataclasses.replace(
+                    prepared,
+                    output=dataclasses.replace(
+                        prepared.output,
+                        fwd_gather_ptrs=backing[0, :table_rows],
+                        scatter_ptrs=backing[1, :table_rows],
+                    ),
+                )
+
+                routing_metadata_impl._clear_prepared_decode_routing(prepared)
+
+                cleared = min(required, table_rows)
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, :cleared], torch.zeros_like(backing[:, :cleared])
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, cleared:],
+                        torch.full_like(backing[:, cleared:], sentinel),
+                    )
+                )
+
+    def test_bf16_training_fake_matches_real_state_shapes(self) -> None:
+        """BF16 training's fake returns the state shapes of the real forward.
+
+        Traces one training call in real mode (the real op's outputs) and in
+        fake mode (the fake's outputs) and compares the forward node's state
+        shapes. Top-2 of 4 local experts at EP 1, 8 tokens: the pointer tables
+        hold 8 x 2 = 16 rows, below num_experts x tokens = 32. Equality is exact.
+        """
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case(inference=False)
+        x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+        for tensor in (x_TD, topk_scores_TK, w13_EFD, w2_EDF):
+            tensor.requires_grad_()
+
+        def run(
+            x_TD: torch.Tensor,
+            topk_expert_ids_TK: torch.Tensor,
+            topk_scores_TK: torch.Tensor,
+        ) -> torch.Tensor:
+            """Run one BF16 training forward through the registered operation."""
+            return dist_moe.routed_experts(
+                x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF, context
+            )
+
+        state_shapes = {}
+        for tracing_mode in ("real", "fake"):
+            context.reset()
+            traced = make_fx(
+                run, tracing_mode=tracing_mode, _allow_non_fake_inputs=True
+            )(x_TD, topk_expert_ids_TK, topk_scores_TK)
+            (forward_node,) = [
+                node
+                for node in traced.graph.nodes
+                if node.target is torch.ops.dist_moe.bf16_forward.default
+            ]
+            _, state_tensors = forward_node.meta["val"]
+            state_shapes[tracing_mode] = [
+                tuple(tensor.shape) for tensor in state_tensors
+            ]
+        self.assertEqual(state_shapes["fake"], state_shapes["real"])
+
     def test_scratch_only_plan_preserves_activation_stack(self) -> None:
         """A grad-free BF16 plan must not leave state for a nonexistent backward."""
         config = ModelConfig(

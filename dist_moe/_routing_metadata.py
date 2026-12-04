@@ -133,6 +133,20 @@ def to_tl_dtype(dtype: torch.dtype) -> tl.dtype:
             raise NotImplementedError(f"No support for {dtype=}!")
 
 
+def _max_received_rows(
+    *, world_size: int, num_tokens: int, topk: int, num_local_experts: int
+) -> int:
+    """Return the most routed rows one rank can receive in a call.
+
+    Every rank sends ``num_tokens`` tokens (routing traps otherwise), and a token
+    picks each expert at most once, so it sends at most
+    ``min(topk, num_local_experts)`` rows to one rank.
+
+    Example: 4 ranks, 128 tokens, top-8, 64 local experts -> 4 * 128 * 8 = 4096.
+    """
+    return world_size * num_tokens * min(topk, num_local_experts)
+
+
 def _routing_ptrs_size(
     *,
     world_size: int,
@@ -153,10 +167,15 @@ def _routing_ptrs_size(
     Returns:
         Required routing-pointer capacity.
     """
+    max_unpadded = _max_received_rows(
+        world_size=world_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        num_local_experts=num_local_experts,
+    )
     if m_multiple_of <= 0:
-        return world_size * num_local_experts * num_tokens
+        return max_unpadded
 
-    max_unpadded = world_size * num_tokens * min(topk, num_local_experts)
     max_padded = max_unpadded + num_local_experts * (m_multiple_of - 1)
     return ((max_padded + m_multiple_of - 1) // m_multiple_of) * m_multiple_of
 
@@ -539,7 +558,20 @@ def _clear_prepared_decode_routing(
     workspace_1_size = (
         counter_workspaces[1].numel() if len(counter_workspaces) > 1 else 0
     )
-    ptrs_size = prepared.output.fwd_gather_ptrs.numel()
+    # Clear only the rows this call can fill, and never past the tables: routing
+    # writes at most this many (padding included), and every GEMM reads rows
+    # inside its expert's padded range.
+    ptrs_size = min(
+        _routing_ptrs_size(
+            world_size=prepared.world_size,
+            num_tokens=prepared.num_tokens,
+            topk=prepared.topk,
+            num_local_experts=prepared.num_local_experts,
+            m_multiple_of=prepared.m_multiple_of,
+        ),
+        prepared.output.fwd_gather_ptrs.numel(),
+        prepared.output.scatter_ptrs.numel(),
+    )
     clear_size = max(
         ptrs_size,
         prepared.num_experts,
