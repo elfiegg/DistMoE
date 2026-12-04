@@ -3238,6 +3238,60 @@ class DistMoeKernelTest(unittest.TestCase):
         self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
         self.assertEqual(torch.count_nonzero(actual_TD[7]).item(), 0)
 
+    def test_blockscaled_mega_decode_gather_places_row_scales(self) -> None:
+        """Mega's decode gather puts every row's scale bytes in the right place.
+
+        40 tokens over 64 experts, so most gather blocks are padding. Each (token,
+        scale block) gets a power of two that repeats every 7 blocks, so a scale byte
+        in the wrong row, or 8 or 16 scale columns off, moves its block by at least 2x:
+
+            MXFP8, hidden 2048: 64 scale columns, so a row spans several 16-byte loads
+            NVFP4, hidden 768:  48 scale columns, so 3 loads read scales and no byte
+                                from column 48 on (the per-token global scale) is stored
+
+        Output within each format's tolerance of the dense reference.
+        """
+        for block_format, hidden_dim, scale_block in (
+            (dist_moe.BlockScaledFormat.MXFP8_E4M3, 2048, 32),
+            (dist_moe.BlockScaledFormat.NVFP4, 768, 16),
+        ):
+            with self.subTest(format=block_format):
+                policy = dist_moe.BlockScaledConfig(
+                    format=block_format, pipeline="mega"
+                )
+                context, case_a, _, w13_EFD, w2_EDF = self._create_case(
+                    num_experts=64,
+                    num_tokens=40,
+                    hidden_dim=hidden_dim,
+                    block_scaled=policy,
+                )
+                x_TD, topk_expert_ids_TK, topk_scores_TK = case_a
+                block_D = torch.arange(hidden_dim, device="cuda") // scale_block
+                token_T1 = torch.arange(x_TD.shape[0], device="cuda")[:, None]
+                x_TD = x_TD * torch.exp2(((block_D + token_T1) % 7 - 3).float()).to(
+                    x_TD.dtype
+                )
+                weights = (
+                    dist_moe.prepare_block_scaled_weight(
+                        w13_EFD, policy, inference=True, fuse_swiglu=True
+                    ),
+                    dist_moe.prepare_block_scaled_weight(
+                        w2_EDF, policy, inference=True
+                    ),
+                )
+                with torch.no_grad():
+                    actual_TD = dist_moe.routed_experts(
+                        x_TD, topk_expert_ids_TK, topk_scores_TK, *weights, context
+                    )
+                expected_TD = _reference_moe(
+                    x_TD, topk_expert_ids_TK, topk_scores_TK, w13_EFD, w2_EDF
+                )
+                _rtol, _atol, relative_l2, cosine = _blockscaled_tolerance(
+                    policy.format, "fwd"
+                )
+                self.assertLess(_relative_l2(actual_TD, expected_TD), relative_l2)
+                self.assertGreater(_cosine_similarity(actual_TD, expected_TD), cosine)
+
     def test_mxfp8_inference_accepts_rmsnorm_weight(self) -> None:
         """Registered MXFP8 inference with a weighted RMSNorm matches eager bitwise."""
         for pipeline, fuse_swiglu in (("staged", False), ("mega", True)):
