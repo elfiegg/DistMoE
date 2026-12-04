@@ -721,25 +721,37 @@ def build_grouped_gemm_configs() -> dict[str, dict[str, int]]:
     return configs
 
 
-def _decode_tile_rows(rows_per_expert: int) -> int:
-    """Return the GEMM's M tile rows for ``rows_per_expert`` routed rows per expert.
+# Decode GEMMs with at most this many routed rows per local expert use swap-AB
+# (`_decode_swap_ab_config`).
+_DECODE_SWAP_AB_MAX_ROWS_PER_EXPERT = 24
 
-    A 64-row tile has more smem stages (9 vs 4). A 128-row tile keeps a busy
-    expert in one tile. The busiest expert is estimated as the mean plus 2
+
+def _decode_tile_rows(rows_per_expert: int) -> int:
+    """Return the token tile rows for ``rows_per_expert`` routed rows per local expert.
+
+    32 rows is the swap-AB tile: tokens on the MMA's N side, so a stage holds less
+    padding. A 64-row tile has more smem stages (9 vs 4). A 128-row tile keeps a
+    busy expert in one tile. The busiest expert is estimated as the mean plus 2
     standard deviations (about Poisson), which assumes roughly uniform routing:
 
+        rows 16 -> 32 (swap-AB)
         rows 30 -> busiest 41 -> 64
         rows 49 -> busiest 63 -> 64
         rows 50 -> busiest 65 -> 128
     """
-    # The bound sits in the measured crossover (BF16 decode). With uniform routing the
-    # 128-row tile wins from a mean of 44-48 rows per expert at D 2048, F 512, EP 4
-    # (top-8 of 256 experts), and only above 56 at EP 1 or at D 7168, F 2048. With
-    # routing recorded from Qwen3.5 it is as fast or faster from 50 in all three.
+    # Both bounds sit in measured crossovers (BF16 decode, uniform routing), where
+    # the larger tile starts to win, in mean rows per expert (top-8 of 256 experts):
+    #   32 vs 64 rows: 17-23 at D 2048, F 512 and EP 4. About 26 at EP 1. Above 29
+    #     at D 7168, F 2048.
+    #   64 vs 128 rows: 44-48 at D 2048, F 512 and EP 4. Above 56 at EP 1, and at
+    #     D 7168, F 2048. With routing recorded from Qwen3.5, 128 rows is as fast or
+    #     faster from 50 in all three.
     # TODO: pick the tile by timing the candidates at CUDA graph capture (autotune).
-    # The crossover moves with the shape and EP (above), so one fixed bound misses
-    # it for some shapes. It waits for a capture-time timing step, which dist_moe
+    # The crossovers move with the shape and EP (above), so fixed bounds miss them
+    # for some shapes. It waits for a capture-time timing step, which dist_moe
     # doesn't have.
+    if rows_per_expert <= _DECODE_SWAP_AB_MAX_ROWS_PER_EXPERT:
+        return 32
     busiest_rows = rows_per_expert + math.ceil(2 * math.sqrt(rows_per_expert))
     return 64 if busiest_rows <= 64 else _NATIVE_FPROP_MAX_1CTA_BLOCK_M
 
@@ -768,7 +780,9 @@ def derive_auto_grouped_gemm_fprop_config(
     )
     if block_m <= _NATIVE_FPROP_MAX_1CTA_BLOCK_M:
         # Rows per expert come from the padded T: CUDA graphs fix it at capture.
-        block_m = _decode_tile_rows(m_per_group)
+        # The caller picks swap-AB first (`_decode_swap_ab_config`), so a 32-row
+        # tile means the smallest unswapped tile, 64 rows, here.
+        block_m = max(64, _decode_tile_rows(m_per_group))
     else:
         block_m = (
             _NATIVE_FPROP_MIDDLE_BLOCK_M
@@ -2425,6 +2439,41 @@ def _swap_ab_inference_config(
     if derived is None:
         return config_name
     return f"{registered_grouped_gemm_config_name(derived)}{_SWAP_AB_CONFIG_SUFFIX}"
+
+
+_DECODE_SWAP_AB_TILE = derive_grouped_gemm_config(
+    num_ctas=1,
+    num_mmas=1,
+    block_m=_NATIVE_FPROP_MAX_1CTA_BLOCK_M,
+    block_n=32,
+    block_k=128,
+    tma_store_epilogue=False,
+)
+
+
+def _decode_swap_ab_config(estimated_rows: int, w_ENK: torch.Tensor) -> str | None:
+    """Swapped 32-token-tile config for decode (few rows per expert), else ``None``.
+
+    A stage holds 4 KB of tokens per 16 KB of weights instead of 8 KB of mostly
+    padded 64-row tiles, so more weight bytes are in flight.
+
+    Args:
+        estimated_rows: Host estimate of routed rows on this rank (``T * top_k``).
+        w_ENK: Local W13 ``[E, 2F, D]`` or W2 ``[E, D, F]`` weights. The GEMM
+            swaps only when ``N`` is a multiple of the tile's 128-row weight side.
+
+    Example, 64 local experts, top-8:
+        64 tokens  ->  512 rows,  8 per expert -> "1cta1mma_bm128_bn32_bk128_swap_ab"
+        256 tokens -> 2048 rows, 32 per expert -> None
+    """
+    num_experts, out_dim, _ = w_ENK.shape
+    if (
+        out_dim % _DECODE_SWAP_AB_TILE["BLOCK_SIZE_M"] == 0
+        and _decode_tile_rows(_ceil_div(estimated_rows, num_experts)) == 32
+    ):
+        name = registered_grouped_gemm_config_name(_DECODE_SWAP_AB_TILE)
+        return f"{name}{_SWAP_AB_CONFIG_SUFFIX}"
+    return None
 
 
 def resolve_swizzled_inference_config(

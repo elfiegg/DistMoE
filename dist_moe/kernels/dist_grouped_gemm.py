@@ -238,6 +238,7 @@ def _get_dist_kernel(
     swiglu_emit_h1: bool = False,
     use_pdl: bool = False,
     block_major_weights: bool = False,
+    single_activation_tensormap: bool = False,
 ) -> DistGroupedGemmKernel:
     """Return a cached kernel with the exact scheduling and SwiGLU controls."""
     swiglu_clamped, swiglu_alpha, swiglu_limit = canonical_swiglu_clamp(
@@ -264,6 +265,7 @@ def _get_dist_kernel(
         swiglu_emit_h1,
         use_pdl,
         block_major_weights,
+        single_activation_tensormap,
     )
     obj = _DIST_KERNEL_CACHE.get(key)
     if obj is None:
@@ -288,6 +290,7 @@ def _get_dist_kernel(
             gather_k_segments=gather_k_segments,
             use_pdl=use_pdl,
             block_major_weights=block_major_weights,
+            single_activation_tensormap=single_activation_tensormap,
         )
         _DIST_KERNEL_CACHE[key] = obj
     return obj
@@ -760,10 +763,8 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
     swap_ab = (
         bool(kernel_override.SWAP_AB)
         if kernel_override is not None
-        else problem_type == _FPROP and is_dispatch and config_swap_ab
+        else problem_type == _FPROP and config_swap_ab
     )
-    if swap_ab and use_activation_buffer:
-        raise ValueError("distributed SWAP_AB does not support activation_buffer")
     # The kernel rejects the other unsupported modes when it is built.
     if block_major_weights and (
         kernel_override is not None
@@ -796,6 +797,15 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
     token_tile = int(cfg["BLOCK_SIZE_N"] if swap_ab else cfg["BLOCK_SIZE_M"])
     has_padded_activation = m_multiple_of is not None and not use_activation_buffer
     host_a_tensormap = has_padded_activation and not swap_ab
+    # Other launches keep a per-group A descriptor (the kernel rejects these).
+    single_activation_tensormap = problem_type == _FPROP and not (
+        host_a_tensormap or cfg["NUM_CTAS"] != 1
+    )
+    if swap_ab and use_activation_buffer and not single_activation_tensormap:
+        raise ValueError(
+            "distributed SWAP_AB with activation_buffer needs the single activation "
+            f"descriptor (1-CTA FPROP, no host A descriptor): config={config!r}"
+        )
     has_padding_sentinels = has_padding_sentinels or has_padded_activation
     if has_padded_activation and m_multiple_of % token_tile != 0:
         raise ValueError(
@@ -867,6 +877,7 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
             swiglu_emit_h1=swiglu_emit_h1,
             use_pdl=pdl_enabled(),
             block_major_weights=block_major_weights,
+            single_activation_tensormap=single_activation_tensormap,
         )
     else:
         kernel = kernel_override
@@ -1112,6 +1123,7 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
         kernel.GATHER_K_SEGMENTS,
         kernel.use_pdl,
         kernel.block_major_weights,
+        kernel.SINGLE_ACTIVATION_TENSORMAP,
     )
     # Kernel-logical axes depend on problem_type:
     #   FPROP: out=N_w, in=K_w    → kernel (kernel_M, N_w, K_w)
@@ -1282,9 +1294,11 @@ def dist_grouped_gemm_fprop_dispatch(
 
     When `activation_buffer` is provided, `y` and `x_gathered` must be
     int64[1] device tensors holding byte offsets into the buffer (kernel
-    patches TMA descriptors at runtime). The caller must pre-stage `x` to
-    symm-mem and barrier the EP group before this launch. Addresses must
-    be 128-byte aligned.
+    patches TMA descriptors at runtime). An unpadded 1-CTA launch patches the
+    activation descriptor (A, or B when swapped) once per CTA instead of once per
+    expert. Other launches keep per-expert descriptors. The caller must pre-stage
+    `x` to symm-mem and barrier the EP group before this launch. Addresses must be
+    128-byte aligned.
 
     In that mode `swiglu_h2` is also an int64[1] device byte offset. Existing
     context storage supplies all three disjoint packed destinations: y has
@@ -1626,7 +1640,8 @@ def dist_grouped_gemm_fprop_combine(
     GEMM outputs in via `scatter_ptrs`).
 
     When `activation_buffer` is provided, `x` is an int64[1] byte-offset
-    tensor; kernel patches its A-tensor TMA descriptor at runtime.
+    tensor. The kernel patches its A-tensor TMA descriptor at runtime, once per
+    CTA under the dispatch launch's rule.
     Addresses must be 128-byte aligned.
 
     `precleared_counter_storage` and `block_major_weights` follow the dispatch

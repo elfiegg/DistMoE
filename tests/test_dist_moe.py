@@ -5543,6 +5543,56 @@ class DistMoeKernelTest(unittest.TestCase):
                 *training_case, prepared_w13, prepared_w2, training_context
             )
 
+    def test_bf16_inference_swap_ab_matches_default(self) -> None:
+        """Decode-sized swapped GEMMs give the default tiles' exact output.
+
+        The shared case has 4 rows per expert, so dispatch and combine build
+        swapped kernels on the single activation descriptor, with row-major and
+        block-major weights. Both outputs must equal the call with the gate off.
+        """
+        context, case_a, _, w13_EFD, w2_EDF = self._create_case()
+        block_w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD)
+        block_w2 = dist_moe.prepare_bf16_block_major_weight(w2_EDF)
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+        kernels = []
+
+        def record_kernel(*args, **kwargs):
+            kernels.append(get_kernel(*args, **kwargs))
+            return kernels[-1]
+
+        with torch.inference_mode():
+            with mock.patch.object(
+                grouped_gemm_config_impl,
+                "_decode_swap_ab_config",
+                lambda *args: None,
+            ):
+                default_TD = dist_moe.routed_experts(*case_a, w13_EFD, w2_EDF, context)
+            with mock.patch.object(
+                dist_grouped_gemm_impl, "_get_dist_kernel", record_kernel
+            ):
+                swapped_TD = dist_moe.routed_experts(*case_a, w13_EFD, w2_EDF, context)
+                block_TD = dist_moe.routed_experts(
+                    *case_a, block_w13, block_w2, context
+                )
+        context.close()
+        torch.testing.assert_close(swapped_TD, default_TD, rtol=0, atol=0)
+        torch.testing.assert_close(block_TD, default_TD, rtol=0, atol=0)
+        self.assertEqual(
+            {
+                (kernel.mode, kernel.block_major_weights)
+                for kernel in kernels
+                if kernel.SWAP_AB and kernel.SINGLE_ACTIVATION_TENSORMAP
+            },
+            {
+                (mode, block_major)
+                for mode in (
+                    dist_grouped_gemm_impl.DistGroupedGemmKernel.DISPATCH,
+                    dist_grouped_gemm_impl.DistGroupedGemmKernel.COMBINE,
+                )
+                for block_major in (False, True)
+            },
+        )
+
     def test_two_saved_layers_match_reference_without_recompute(self) -> None:
         """Each layer retains its own post-combine state for score gradients."""
         context, case_a, case_b, w13_first, w2_first = self._create_case(
@@ -6130,6 +6180,216 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     block_scaled,
                     max_num_tokens=256,
                 )
+
+    @with_comms
+    def test_bf16_inference_single_activation_tensormap_matches_per_group(self) -> None:
+        """One A descriptor per CTA gives the per-group descriptors' exact output.
+
+        Two ranks, BF16 inference, the auto (one-CTA) config. Routing is uneven:
+        expert 0 gets more than one 64-row tile, most experts get no rows, rank 1
+        sends nothing in one case, and NaN tokens sit next to valid ones, so tile
+        tails load other experts' rows, including NaN rows. Valid outputs must be
+        bitwise equal to the same call with per-group descriptors, and both GEMMs
+        must have used the single descriptor. Forced swapped tiles (2 to 180 rows
+        per expert) must match too: the only swapped combine over real peers. No
+        other test runs BF16 inference over real peers.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim = 16, 4, 256, 256
+        config = dist_moe.Config(
+            max_num_local_input_tokens=128,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            inference=True,
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(11)
+        num_local_experts = num_experts // self.world_size
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+        single_flags = []
+
+        def record_kernel(*args, **kwargs):
+            single_flags.append((kwargs["mode"], kwargs["single_activation_tensormap"]))
+            return get_kernel(*args, **kwargs)
+
+        swap_config = "1cta1mma_bm128_bn32_bk128_swap_ab"
+
+        def per_group_kernel(*args, **kwargs):
+            kwargs["single_activation_tensormap"] = False
+            return get_kernel(*args, **kwargs)
+
+        # (tokens per rank, experts every token picks, rank-1 sends nothing)
+        for num_tokens, picks, rank1_empty in (
+            (90, (0, 3, 9, 14), False),
+            (1, (0, 7, 8, 15), False),
+            (33, (0, 1, 2, 3), True),
+        ):
+            x = torch.randn(
+                num_tokens, hidden_dim, device=device, generator=generator
+            ).bfloat16()
+            x[1::5] = float("nan")
+            ids = torch.tensor(picks, device=device).expand(num_tokens, -1).clone()
+            scores = torch.rand(
+                num_tokens, top_k, device=device, generator=generator
+            ).softmax(dim=-1)
+            if rank1_empty and rank == 1:
+                ids.fill_(-1)
+                scores.zero_()
+            single_flags.clear()
+            # Per-group descriptors exist for non-swapped tiles only.
+            with (
+                torch.inference_mode(),
+                mock.patch.object(
+                    grouped_gemm_config_impl,
+                    "_decode_swap_ab_config",
+                    lambda *args: None,
+                ),
+            ):
+                with mock.patch.object(
+                    dist_grouped_gemm_impl, "_get_dist_kernel", record_kernel
+                ):
+                    single = dist_moe.routed_experts(x, ids, scores, w13, w2, context)
+                with mock.patch.object(
+                    dist_grouped_gemm_impl, "_get_dist_kernel", per_group_kernel
+                ):
+                    per_group = dist_moe.routed_experts(
+                        x, ids, scores, w13, w2, context
+                    )
+            # Forced swapped tiles (2 to 180 rows per expert, up to six 32-token
+            # tiles) must give the single descriptor's output too.
+            with (
+                torch.inference_mode(),
+                mock.patch.object(
+                    grouped_gemm_config_impl,
+                    "_decode_swap_ab_config",
+                    lambda *args: swap_config,
+                ),
+            ):
+                swapped = dist_moe.routed_experts(x, ids, scores, w13, w2, context)
+            self.assertTrue(single_flags and all(flag for _, flag in single_flags))
+            valid = torch.isfinite(x).all(dim=1)
+            self.assertTrue(torch.isfinite(single[valid]).all())
+            torch.testing.assert_close(single[valid], per_group[valid], rtol=0, atol=0)
+            torch.testing.assert_close(swapped[valid], single[valid], rtol=0, atol=0)
+        context.close()
+
+    @with_comms
+    def test_bf16_training_single_activation_tensormap_matches_per_group(self) -> None:
+        """Training with a one-CTA preset: one A descriptor gives the per-group result.
+
+        Two ranks, BF16 training, preset `1cta1mma_bm128_bn128`. Expert 0 gets
+        320 rows on each rank (a partial third 128-row tile), so tile tails load
+        other experts' rows. The output and the x, scores, W13 and W2 gradients
+        must be bitwise equal to the same call with per-group descriptors, and
+        every forward GEMM must have used the single descriptor.
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_experts, top_k, hidden_dim, intermediate_dim = 16, 4, 256, 256
+        num_tokens = 160
+        config = dist_moe.Config(
+            max_num_local_input_tokens=num_tokens,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(self.world_size),
+            bf16_grouped_gemm_preset="1cta1mma_bm128_bn128",
+        )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+        generator = torch.Generator(device=device).manual_seed(13)
+        num_local_experts = num_experts // self.world_size
+        x = torch.randn(
+            num_tokens, hidden_dim, device=device, generator=generator
+        ).bfloat16()
+        ids = torch.tensor((0, 3, 9, 14), device=device).expand(num_tokens, -1).clone()
+        scores = torch.rand(
+            num_tokens, top_k, device=device, generator=generator
+        ).softmax(dim=-1)
+        w13 = (
+            torch.randn(
+                num_local_experts,
+                2 * intermediate_dim,
+                hidden_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(hidden_dim**-0.5)
+            .bfloat16()
+        )
+        w2 = (
+            torch.randn(
+                num_local_experts,
+                hidden_dim,
+                intermediate_dim,
+                device=device,
+                generator=generator,
+            )
+            .mul_(intermediate_dim**-0.5)
+            .bfloat16()
+        )
+        grad_output = torch.randn(
+            num_tokens, hidden_dim, device=device, generator=generator
+        ).bfloat16()
+        get_kernel = dist_grouped_gemm_impl._get_dist_kernel
+        fprop_flags = []
+
+        def record_kernel(*args, **kwargs):
+            if kwargs["problem_type"] == grouped_gemm_impl._FPROP:
+                fprop_flags.append(kwargs["single_activation_tensormap"])
+            return get_kernel(*args, **kwargs)
+
+        def per_group_kernel(*args, **kwargs):
+            kwargs["single_activation_tensormap"] = False
+            return get_kernel(*args, **kwargs)
+
+        def forward_backward(kernel) -> tuple[torch.Tensor, ...]:
+            inputs = [t.clone().requires_grad_() for t in (x, scores, w13, w2)]
+            x_TD, scores_TK, w13_EFD, w2_EDF = inputs
+            with mock.patch.object(dist_grouped_gemm_impl, "_get_dist_kernel", kernel):
+                output = dist_moe.routed_experts(
+                    x_TD, ids, scores_TK, w13_EFD, w2_EDF, context
+                )
+                output.backward(grad_output)
+            return (output.detach(), *(t.grad for t in inputs))
+
+        single = forward_backward(record_kernel)
+        per_group = forward_backward(per_group_kernel)
+        self.assertTrue(fprop_flags and all(fprop_flags))
+        for name, actual, expected in zip(
+            ("output", "x", "scores", "w13", "w2"), single, per_group
+        ):
+            with self.subTest(tensor=name):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        context.close()
 
     @with_comms
     def test_fully_padded_rank_exercises_peer_paths(self) -> None:

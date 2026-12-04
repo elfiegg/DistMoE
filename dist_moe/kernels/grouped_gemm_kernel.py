@@ -490,6 +490,15 @@ class GroupedGemmKernel:
     # Rotate each M tile's N-band order (`_tile_coords` DIAG_N_BANDS). Every
     # warp role must decode tiles with the same value.
     DIAG_N_BANDS: bool = False
+    # FPROP only (set by DistGroupedGemmKernel): read every group's A rows through one
+    # descriptor at a row offset. Without this flag, each group patches its own
+    # descriptor and drains the pipeline before the patch.
+    # With it, a tile's tail can load the next group's rows, which may still be
+    # arriving from the gather. That is safe: an output row depends only on its own
+    # A row, and every epilogue stores only rows below m_size (per-group C
+    # descriptor, fused SwiGLU stores, combine scatter `row_in_group < m_size`).
+    # Swapped, the activations are B and the weights keep their host-built descriptor.
+    SINGLE_ACTIVATION_TENSORMAP: bool = False
 
     def __init__(
         self,
@@ -1080,6 +1089,8 @@ class GroupedGemmKernel:
                 BLOCK_SIZE_N=BLOCK_SIZE_N,
                 BLOCK_SIZE_K=BLOCK_SIZE_K,
                 NUM_CTAS=NUM_CTAS,
+                a_coord_layout=mA.layout,
+                b_coord_layout=mB.layout,
             )
         elif warp_idx == MMA_WARP_ID:
             # Retrieve TMEM ptr and build accumulator tensor.
@@ -1363,6 +1374,8 @@ class GroupedGemmKernel:
         BLOCK_SIZE_N: cutlass.Constexpr[int],
         BLOCK_SIZE_K: cutlass.Constexpr[int],
         NUM_CTAS: cutlass.Constexpr[int],
+        a_coord_layout,
+        b_coord_layout,
         secondary_operands=None,
     ):
         """TMA producer task. Ports the TLX producer body in control flow,
@@ -1371,8 +1384,9 @@ class GroupedGemmKernel:
         Mirrors TLX:
             * Persistent atomic-counter scheduler (CTA 0 fetches; CTA 1
               receives via DSMEM).
-            * Per-group: tensormap update once at group entry, then
-              tile-by-tile k-loop until tile_idx leaves the group's range.
+            * Per-group: tensormap update once at group entry (or once per
+              CTA with `SINGLE_ACTIVATION_TENSORMAP`), then tile-by-tile k-loop until
+              tile_idx leaves the group's range.
             * Flow control: `producer_wait_tile_released` placed AFTER TMA
               issue (not before) to avoid a circular deadlock.
             * SENTINEL drain at end so MMA/epilogue consumers terminate.
@@ -1475,6 +1489,65 @@ class GroupedGemmKernel:
         )
         work = visitor.get_work(tile_idx)
 
+        # Per-group A descriptor patch (and the drain before it) unless one
+        # descriptor covers every group.
+        patch_a_per_group = not (
+            self.host_a_tensormap or self.SINGLE_ACTIVATION_TENSORMAP
+        )
+        if cutlass.const_expr(self.SINGLE_ACTIVATION_TENSORMAP):
+            # One A descriptor over every group's rows, from the activation
+            # offset (host_a_tensormap needs padded rows and no activation
+            # buffer). Its extent is the exact row total, so TMA zero-fills past
+            # the last group and never reads past the buffer. It is at least 1 row
+            # so an empty rank never encodes a zero-size descriptor. The warp sums
+            # the group sizes in parallel across lanes. It issues the loads back to
+            # back.
+            total_rows = cutlass.Int32(0)
+            lane = cute.arch.lane_idx()
+            for chunk in cutlass.range_constexpr((G + 31) // 32):
+                if lane + chunk * 32 < G:
+                    total_rows += cutlass.Int32(split_sizes[lane + chunk * 32])
+            for shift in cutlass.range_constexpr(5):
+                total_rows += cute.arch.shuffle_sync_bfly(total_rows, offset=1 << shift)
+            if cutlass.const_expr(self.SWAP_AB):
+                tensormap_manager.update_tensormap(
+                    (
+                        _make_tensor_for_tensormap_update(
+                            b_base_eff,
+                            self.b_dtype,
+                            (M, cutlass.max(total_rows, cutlass.Int32(1)), K),
+                            b_s0,
+                            b_s1,
+                            tensor_index=1,
+                            problem_type=problem_type,
+                        ),
+                    ),
+                    (tma_atom_b,),
+                    (tensormap_b_ptr,),
+                    TMA_WARP_ID,
+                    (tensormap_b_smem_ptr,),
+                )
+                tensormap_manager.fence_tensormap_update(tensormap_b_ptr)
+            else:
+                tensormap_manager.update_tensormap(
+                    (
+                        _make_tensor_for_tensormap_update(
+                            a_base_eff,
+                            self.a_dtype,
+                            (cutlass.max(total_rows, cutlass.Int32(1)), N, K),
+                            a_s0,
+                            a_s1,
+                            tensor_index=0,
+                            problem_type=problem_type,
+                        ),
+                    ),
+                    (tma_atom_a,),
+                    (tensormap_a_ptr,),
+                    TMA_WARP_ID,
+                    (tensormap_a_smem_ptr,),
+                )
+                tensormap_manager.fence_tensormap_update(tensormap_a_ptr)
+
         while work.is_valid_tile:
             g = work.group_idx
             m_size = work.m_size
@@ -1482,6 +1555,20 @@ class GroupedGemmKernel:
             k_size = work.k_size
             num_k_tiles = work.num_k_tiles
             prev_accum_cnt_smem = accum_cnt_smem
+            group_tAgA = tAgA
+            group_tBgB = tBgB
+            if cutlass.const_expr(self.SINGLE_ACTIVATION_TENSORMAP and self.SWAP_AB):
+                # Swapped, the activations are B: shift B's coordinates instead.
+                b_coords = cute.make_tensor(tBgB.iterator, b_coord_layout)
+                group_b_coords = cute.domain_offset((work.split_prefix, 0, 0), b_coords)
+                group_tBgB = cute.make_tensor(group_b_coords.iterator, tBgB.layout)
+            elif cutlass.const_expr(self.SINGLE_ACTIVATION_TENSORMAP):
+                # Shift the A coordinates to this group's first row. domain_offset
+                # needs the (M, K, L) coordinate profile, which the partitioned
+                # tAgA.layout has lost (same idiom as gemm_warp_roles.py).
+                a_coords = cute.make_tensor(tAgA.iterator, a_coord_layout)
+                group_a_coords = cute.domain_offset((work.split_prefix, 0, 0), a_coords)
+                group_tAgA = cute.make_tensor(group_a_coords.iterator, tAgA.layout)
 
             if work.is_valid_tile:
                 # ---- Per-group tensormap update --------------------------
@@ -1551,7 +1638,7 @@ class GroupedGemmKernel:
                             activation_buffer_size_bytes=activation_buffer_size_bytes,
                             warp_scoped_diagnostic=True,
                         )
-                if cutlass.const_expr(not self.host_a_tensormap):
+                if cutlass.const_expr(patch_a_per_group):
                     a_base_g = a_base_eff + a_off_bytes
                     real_tensor_a = _make_tensor_for_tensormap_update(
                         a_base_g,
@@ -1562,9 +1649,7 @@ class GroupedGemmKernel:
                         tensor_index=0,
                         problem_type=problem_type,
                     )
-                if cutlass.const_expr(
-                    not self.host_a_tensormap and self.host_b_tensormap
-                ):
+                if cutlass.const_expr(patch_a_per_group and self.host_b_tensormap):
                     tensormap_manager.update_tensormap(
                         (real_tensor_a,),
                         (tma_atom_a,),
@@ -1572,7 +1657,9 @@ class GroupedGemmKernel:
                         TMA_WARP_ID,
                         (tensormap_a_smem_ptr,),
                     )
-                elif cutlass.const_expr(not self.host_b_tensormap):
+                elif cutlass.const_expr(
+                    not self.host_b_tensormap and not self.SINGLE_ACTIVATION_TENSORMAP
+                ):
                     b_base_g = b_base_eff + b_off_bytes
                     real_tensor_b = _make_tensor_for_tensormap_update(
                         b_base_g,
@@ -1604,17 +1691,22 @@ class GroupedGemmKernel:
                 # TMA proxy before any TMA load below uses it. ONCE per group
                 # (the descriptor doesn't change between tiles within a group),
                 # not per tile — the per-tile placement was wasteful.
-                if cutlass.const_expr(not self.host_a_tensormap):
+                if cutlass.const_expr(patch_a_per_group):
                     tensormap_manager.fence_tensormap_update(tensormap_a_ptr)
-                if cutlass.const_expr(not self.host_b_tensormap):
+                if cutlass.const_expr(
+                    not self.host_b_tensormap and not self.SINGLE_ACTIVATION_TENSORMAP
+                ):
                     tensormap_manager.fence_tensormap_update(tensormap_b_ptr)
 
-                # The weights are the B operand only in a non-swapped forward. That
-                # forward always loads B through the host tensormap, so only those
-                # copies take the policy.
+                # Forward weights load through a host descriptor: B, or A when
+                # swapped (tokens on N). Only those copies take the policy.
                 weight_policy = None
-                if cutlass.const_expr(problem_type == _FPROP and not self.SWAP_AB):
-                    weight_policy = _weight_l2_policy(m_size, self.BLOCK_SIZE_M)
+                if cutlass.const_expr(problem_type == _FPROP):
+                    token_rows = n_size if self.SWAP_AB else m_size
+                    token_tile = (
+                        self.BLOCK_SIZE_N if self.SWAP_AB else self.BLOCK_SIZE_M
+                    )
+                    weight_policy = _weight_l2_policy(token_rows, token_tile)
 
                 # Loop while current tile_idx falls within this group.
                 while work.is_valid_tile and work.group_idx == g:
@@ -1696,7 +1788,7 @@ class GroupedGemmKernel:
                                     )
                                     cute.copy(
                                         tma_atom_b,
-                                        tBgB[(None, tile_n_idx, kk, 0)],
+                                        group_tBgB[(None, tile_n_idx, kk, 0)],
                                         tBsB[(None, buf)],
                                         tma_bar_ptr=ab_full_mbar + buf,
                                         mcast_mask=b_full_mcast_mask,
@@ -1737,13 +1829,24 @@ class GroupedGemmKernel:
                                 tma_bar_ptr=ab_full_mbar + buf,
                                 mcast_mask=a_full_mcast_mask,
                             )
+                        elif cutlass.const_expr(
+                            self.SINGLE_ACTIVATION_TENSORMAP and self.SWAP_AB
+                        ):
+                            cute.copy(
+                                tma_atom_a,
+                                tAgA[(None, tile_m_idx, kk, g)],
+                                tAsA[(None, buf)],
+                                tma_bar_ptr=ab_full_mbar + buf,
+                                mcast_mask=a_full_mcast_mask,
+                                cache_policy=weight_policy,
+                            )
                         else:
                             a_desc_ptr = tensormap_manager.get_tensormap_ptr(
                                 tensormap_a_ptr, cute.AddressSpace.generic
                             )
                             cute.copy(
                                 tma_atom_a,
-                                tAgA[(None, tile_m_idx, kk, 0)],
+                                group_tAgA[(None, tile_m_idx, kk, 0)],
                                 tAsA[(None, buf)],
                                 tma_bar_ptr=ab_full_mbar + buf,
                                 mcast_mask=a_full_mcast_mask,
@@ -1789,13 +1892,24 @@ class GroupedGemmKernel:
                                 tma_bar_ptr=ab_full_mbar + buf,
                                 mcast_mask=a_full_mcast_mask,
                             )
+                        elif cutlass.const_expr(
+                            self.SINGLE_ACTIVATION_TENSORMAP and self.SWAP_AB
+                        ):
+                            cute.copy(
+                                tma_atom_a,
+                                tAgA[(None, tile_m_idx, kk, g)],
+                                tAsA[(None, buf)],
+                                tma_bar_ptr=ab_full_mbar + buf,
+                                mcast_mask=a_full_mcast_mask,
+                                cache_policy=weight_policy,
+                            )
                         else:
                             a_desc_ptr = tensormap_manager.get_tensormap_ptr(
                                 tensormap_a_ptr, cute.AddressSpace.generic
                             )
                             cute.copy(
                                 tma_atom_a,
-                                tAgA[(None, tile_m_idx, kk, 0)],
+                                group_tAgA[(None, tile_m_idx, kk, 0)],
                                 tAsA[(None, buf)],
                                 tma_bar_ptr=ab_full_mbar + buf,
                                 mcast_mask=a_full_mcast_mask,
@@ -1816,7 +1930,7 @@ class GroupedGemmKernel:
                             )
                             cute.copy(
                                 tma_atom_b,
-                                tBgB[(None, tile_n_idx, kk, 0)],
+                                group_tBgB[(None, tile_n_idx, kk, 0)],
                                 tBsB[(None, buf)],
                                 tma_bar_ptr=ab_full_mbar + buf,
                                 mcast_mask=b_full_mcast_mask,
@@ -1841,12 +1955,14 @@ class GroupedGemmKernel:
             # 2-CTA: leader is the one who armed the bar via
             # mbarrier_arrive_and_expect_tx, so only leader waits. Peer CTA
             # has no equivalent local arrive on this bar.
-            if accum_cnt_smem > prev_accum_cnt_smem:
-                if (NUM_CTAS == 1) or (cluster_cta_rank == 0):
-                    buf, phase = _get_bufidx_phase(
-                        accum_cnt_smem - cutlass.Int32(1), NUM_SMEM_BUFFERS
-                    )
-                    cute.arch.mbarrier_wait(ab_full_mbar + buf, phase)
+            # Skipped when no descriptor is patched per group.
+            if cutlass.const_expr(not self.SINGLE_ACTIVATION_TENSORMAP):
+                if accum_cnt_smem > prev_accum_cnt_smem:
+                    if (NUM_CTAS == 1) or (cluster_cta_rank == 0):
+                        buf, phase = _get_bufidx_phase(
+                            accum_cnt_smem - cutlass.Int32(1), NUM_SMEM_BUFFERS
+                        )
+                        cute.arch.mbarrier_wait(ab_full_mbar + buf, phase)
 
         scheduler.producer_publish_termination(accum_cnt_out)
 

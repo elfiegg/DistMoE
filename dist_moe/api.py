@@ -1980,6 +1980,7 @@ class _Bf16Autograd(torch.autograd.Function):
             copy_routing_and_dispatch,
             swiglu_fwd,
         )
+        from dist_moe.kernels.config import _decode_swap_ab_config
         from dist_moe.kernels.dist_grouped_gemm import (
             _native_swiglu_fwd_config_is_compatible,
             activation_buffer_counter_count,
@@ -2107,6 +2108,9 @@ class _Bf16Autograd(torch.autograd.Function):
             num_groups=w13_EFD.shape[0],
             combine_fprop=True,
         )
+        if fprop_config is None:
+            fprop_config = _decode_swap_ab_config(estimated_num_recv_rows, w13_EFD)
+            combine_config = _decode_swap_ab_config(estimated_num_recv_rows, w2_EDF)
         fused_swiglu_forward = (
             config.activation in ("swiglu", "swiglu_clamped")
             and options.swiglu_clip_stats_out_3 is None
