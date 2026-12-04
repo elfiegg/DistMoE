@@ -209,6 +209,7 @@ def _blockscaled_tma_load_tile(
     NUM_SMEM_BUFFERS: cutlass.Constexpr[int],
     weights_ahead: cutlass.Int32,
     WEIGHTS_AHEAD: cutlass.Constexpr[bool] = False,
+    a_cache_policy=None,
 ) -> cutlass.Int32:
     a_axis, b_axis, sfa_axis, sfb_axis = tile_axes
     a_l, b_l, sfa_l, sfb_l = group_axes
@@ -224,9 +225,11 @@ def _blockscaled_tma_load_tile(
     # ``WEIGHTS_AHEAD`` compilations (DISPATCH decode) back-fill A/SFA into
     # the stages pre-armed by ``_blockscaled_tma_issue_weights_ahead`` and
     # only run the full issue for the remaining stages. Every other
-    # compilation keeps the original loop verbatim: under CuTeDSL 4.6.1 even
-    # an equivalent restructuring of this hot loop reschedules prefill
-    # kernels measurably (+1.7% on staged MXFP8 at 16K tokens/rank).
+    # compilation keeps the original loop verbatim, except that a swapped
+    # FPROP (weights in A) passes ``a_cache_policy`` to its 4 A/SFA copies.
+    # Keep it that way: under CuTeDSL 4.6.1 even an equivalent restructuring
+    # of this hot loop reschedules prefill kernels measurably (+1.7% on staged
+    # MXFP8 at 16K tokens/rank).
     if cutlass.const_expr(WEIGHTS_AHEAD):
         for kk in cutlass.range(weights_ahead, unroll=1):
             buf, phase = _get_bufidx_phase(accum_cnt_smem, NUM_SMEM_BUFFERS)
@@ -338,6 +341,7 @@ def _blockscaled_tma_load_tile(
                     pipeline.sSFA[(None, buf)],
                     tma_bar_ptr=sync.ab_full_mbar + buf,
                     mcast_mask=sfa_full_mcast_mask,
+                    cache_policy=a_cache_policy,
                     tma_desc_ptr=sfa_desc_ptr,
                 )
                 cute.copy(
@@ -354,6 +358,7 @@ def _blockscaled_tma_load_tile(
                     pipeline.sA[(None, buf)],
                     tma_bar_ptr=sync.ab_full_mbar + buf,
                     mcast_mask=a_full_mcast_mask,
+                    cache_policy=a_cache_policy,
                     tma_desc_ptr=a_desc_ptr,
                 )
                 cute.copy(
@@ -371,6 +376,7 @@ def _blockscaled_tma_load_tile(
                     pipeline.sSFA[(None, buf)],
                     tma_bar_ptr=sync.ab_full_mbar + buf,
                     mcast_mask=sfa_full_mcast_mask,
+                    cache_policy=a_cache_policy,
                 )
                 cute.copy(
                     pipeline.tma_atom_sfb,
@@ -385,6 +391,7 @@ def _blockscaled_tma_load_tile(
                     pipeline.sA[(None, buf)],
                     tma_bar_ptr=sync.ab_full_mbar + buf,
                     mcast_mask=a_full_mcast_mask,
+                    cache_policy=a_cache_policy,
                 )
                 cute.copy(
                     pipeline.tma_atom_b,

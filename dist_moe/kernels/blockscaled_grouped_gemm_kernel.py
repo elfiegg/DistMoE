@@ -52,6 +52,7 @@ from .grouped_gemm_kernel import (
     _epilog_wait_pending_tma_store,
     _swap_if,
     _transpose_c_if_swap,
+    _weight_l2_policy,
 )
 from .params import (
     BlockScaledFormatSpec,
@@ -1604,6 +1605,11 @@ class BlockScaledGroupedGemmKernel:
                         )
                         accum_cnt_smem += cutlass.Int32(1)
                 else:
+                    # Swapped FPROP: the weights are A. Stream them evict-first when the
+                    # group's tokens fit one N tile (each weight tile is read once).
+                    a_cache_policy = None
+                    if cutlass.const_expr(self.problem_type == _FPROP and self.SWAP_AB):
+                        a_cache_policy = _weight_l2_policy(n_size, self.BLOCK_SIZE_N)
                     accum_cnt_smem = _blockscaled_tma_load_tile(
                         pipeline,
                         sync,
@@ -1618,6 +1624,7 @@ class BlockScaledGroupedGemmKernel:
                         NUM_SMEM_BUFFERS=self.NUM_SMEM_BUFFERS,
                         weights_ahead=weights_ahead,
                         WEIGHTS_AHEAD=self._tma_weights_ahead_enabled(),
+                        a_cache_policy=a_cache_policy,
                     )
 
                 accum_cnt_out += cutlass.Int32(1)
