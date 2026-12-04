@@ -784,9 +784,15 @@ def derive_auto_grouped_gemm_fprop_config(
         # tile means the smallest unswapped tile, 64 rows, here.
         block_m = max(64, _decode_tile_rows(m_per_group))
     else:
+        # A SwiGLU-writing epilogue (the only caller that sets
+        # epilogue_tile_n_multiple) is slow, so it needs a second TMEM
+        # accumulator to overlap the next tile's MMAs. 2cta2mma_bm512_bn256 fills
+        # TMEM with one, and the 512-row tiles with two (N <= 128) measured slower
+        # than 2cta1mma_bm256_bn256 here, so these epilogues stay on 256-row tiles.
         block_m = (
             _NATIVE_FPROP_MIDDLE_BLOCK_M
             if block_m <= _NATIVE_FPROP_MIDDLE_BLOCK_M
+            or epilogue_tile_n_multiple is not None
             else 512
         )
     num_ctas = 1 if block_m <= _NATIVE_FPROP_MAX_1CTA_BLOCK_M else 2
@@ -2384,10 +2390,13 @@ def _resolve_dist_grouped_gemm_config(
         config_values, config_uses_swap_ab = _dist_grouped_gemm_config(
             deep_prefill_config
         )
-        if epilogue_tile_n_multiple is None or grouped_gemm_epilogue_tile_is_compatible(
-            config_values,
-            epilogue_tile_n_multiple,
-            swap_ab=config_uses_swap_ab,
+        # A SwiGLU-writing epilogue (epilogue_tile_n_multiple) also needs a second
+        # TMEM accumulator to overlap the next tile's MMAs. This tile has one.
+        if epilogue_tile_n_multiple is None or (
+            grouped_gemm_epilogue_tile_is_compatible(
+                config_values, epilogue_tile_n_multiple, swap_ab=config_uses_swap_ab
+            )
+            and config_values["NUM_TMEM_BUFFERS"] >= 2
         ):
             resolved = deep_prefill_config
     if resolved is None:

@@ -23,6 +23,7 @@ from .api import (
     PreparedWeight,
     RMSNormPostprocess,
     routed_experts,
+    should_fuse_bf16_swiglu,
     supports_fused_post_expert_rmsnorm,
     VmmConfig,
 )
@@ -45,5 +46,6 @@ __all__ = [
     "prepare_bf16_block_major_weight",
     "prepare_block_scaled_weight",
     "routed_experts",
+    "should_fuse_bf16_swiglu",
     "supports_fused_post_expert_rmsnorm",
 ]

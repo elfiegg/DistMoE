@@ -394,6 +394,7 @@ class PreparedBf16Weight:
     """
 
     block_major_data: torch.Tensor
+    _interleaved_fc13: bool = False
 
     def __init__(self) -> None:
         """Reject construction outside :func:`prepare_bf16_block_major_weight`.
@@ -404,10 +405,19 @@ class PreparedBf16Weight:
         raise TypeError("use prepare_bf16_block_major_weight()")
 
     @classmethod
-    def _create(cls, *, block_major_data: torch.Tensor) -> PreparedBf16Weight:
-        """Wrap block-major storage that the factory filled."""
+    def _create(
+        cls, *, block_major_data: torch.Tensor, interleaved_fc13: bool = False
+    ) -> PreparedBf16Weight:
+        """Wrap block-major storage that the factory filled.
+
+        Args:
+            block_major_data: The ``[E, K / 64, N, 64]`` storage.
+            interleaved_fc13: Whether the W13 rows are in gate/up groups of 16,
+                for the fused SwiGLU dispatch epilogue.
+        """
         prepared = object.__new__(cls)
         object.__setattr__(prepared, "block_major_data", block_major_data)
+        object.__setattr__(prepared, "_interleaved_fc13", interleaved_fc13)
         return prepared
 
 

@@ -74,6 +74,7 @@ from .formats import (
     SWIGLU_CLAMP_ALPHA_DEFAULT,
     SWIGLU_CLAMP_LIMIT_DEFAULT,
 )
+from .kernels._grouped_gemm_config import NATIVE_SWIZZLE_GROUP_SIZE
 
 if TYPE_CHECKING:
     from ._activation_buffer import (
@@ -100,6 +101,7 @@ __all__ = [
     "prepare_block_scaled_weight",
     "RMSNormPostprocess",
     "routed_experts",
+    "should_fuse_bf16_swiglu",
     "supports_fused_post_expert_rmsnorm",
 ]
 
@@ -1896,6 +1898,7 @@ class _Bf16Autograd(torch.autograd.Function):
         options: ExecutionOptions | None,
         save_for_backward: bool,
         block_major_weights: bool,
+        interleaved_fc13: bool,
     ) -> torch.Tensor:
         """Run routing, fused dispatch, SwiGLU, fused combine, and reduction.
 
@@ -1917,6 +1920,8 @@ class _Bf16Autograd(torch.autograd.Function):
             save_for_backward: Whether autograd can execute a matching backward.
             block_major_weights: Whether W13/W2 are flat views of
                 ``PreparedBf16Weight.block_major_data``.
+            interleaved_fc13: Whether W13's rows are in gate/up groups of 16,
+                so the dispatch epilogue computes SwiGLU.
 
         Returns:
             Local BF16 MoE output.
@@ -2118,6 +2123,7 @@ class _Bf16Autograd(torch.autograd.Function):
             and fprop_config is not None
             and _native_swiglu_fwd_config_is_compatible(fprop_config, w2_EDF.shape[2])
         )
+        dispatch_writes_h2 = fused_swiglu_forward or interleaved_fc13
 
         # 3. Retain the local input only when backward may need device-selected
         # recomputation; all other intermediates follow the planner offsets.
@@ -2150,17 +2156,19 @@ class _Bf16Autograd(torch.autograd.Function):
                 x_gathered=forward_plan.x_gathered_offset,
                 config=fprop_config,
                 estimate_recv_num_tokens=estimated_num_recv_rows,
-                swiglu_h2=forward_plan.h2_offset if fused_swiglu_forward else None,
+                swiglu_h2=forward_plan.h2_offset if dispatch_writes_h2 else None,
+                interleaved_fc13=interleaved_fc13,
                 swiglu_clamped=config.activation == "swiglu_clamped",
                 swiglu_alpha=config.swiglu_alpha,
                 swiglu_limit=config.swiglu_limit,
                 precleared_counter_storage=dispatch_counter_storage,
                 block_major_weights=block_major_weights,
             )
-            # Clip observation, block-major weights and unsupported explicit
-            # presets retain the standalone activation. The native epilogue does
-            # not implement SiTU-GLU. Eligible dispatch emits both H1 and H2.
-            if not fused_swiglu_forward:
+            # Clip observation, block-major W13 without interleave and
+            # unsupported explicit presets retain the standalone activation. The
+            # native epilogue does not implement SiTU-GLU. Eligible dispatch
+            # emits H2, and H1 unless W13 is interleaved.
+            if not dispatch_writes_h2:
                 swiglu_fwd(
                     x=forward_plan.h1_offset,
                     z=forward_plan.h2_offset,
@@ -2688,6 +2696,7 @@ class _Bf16Autograd(torch.autograd.Function):
             None,  # options
             None,  # save_for_backward
             None,  # block_major_weights
+            None,  # interleaved_fc13
         )
 
 
@@ -2703,7 +2712,8 @@ _LIBRARY.define(
     "Tensor(b!) routing_storage, "
     "Tensor(c!) dispatch_storage, Tensor(d!) combine_storage, "
     "Tensor(e!)? swiglu_clip_stats_out_3, float swiglu_clip_limit, "
-    "bool validate_expert_ids, bool block_major_weights, str context_id) "
+    "bool validate_expert_ids, bool block_major_weights, bool interleaved_fc13, "
+    "str context_id) "
     "-> Tensor"
 )
 
@@ -2734,6 +2744,7 @@ def _dist_moe_custom_op_cuda(
     swiglu_clip_limit: float,
     validate_expert_ids: bool,
     block_major_weights: bool,
+    interleaved_fc13: bool,
     context_id: str,
 ) -> torch.Tensor:
     """Run the CUDA implementation through its autograd function.
@@ -2764,6 +2775,7 @@ def _dist_moe_custom_op_cuda(
         validate_expert_ids: Whether publication validates expert-ID bounds.
         block_major_weights: Whether W13/W2 are flat views of
             ``PreparedBf16Weight.block_major_data``.
+        interleaved_fc13: Whether W13's rows are in gate/up groups of 16.
         context_id: Process-local execution context identifier.
 
     Returns:
@@ -2813,6 +2825,7 @@ def _dist_moe_custom_op_cuda(
             ),
             False,
             block_major_weights,
+            interleaved_fc13,
         )
 
 
@@ -2842,6 +2855,7 @@ def _dist_moe_custom_op_meta(
     swiglu_clip_limit: float,
     validate_expert_ids: bool,
     block_major_weights: bool,
+    interleaved_fc13: bool,
     context_id: str,
 ) -> torch.Tensor:
     """Describe the inference custom-op output without communication.
@@ -2969,6 +2983,7 @@ def _run_registered_bf16_forward(
             validate_expert_ids=validate_expert_ids,
         ),
         True,
+        False,
         False,
     )
     saved_tensors = kernel_ctx.saved_tensors
@@ -4075,10 +4090,29 @@ def routed_experts(  # noqa: C901
             raise ValueError(
                 "PreparedBf16Weight cannot be combined with weights_preprocess_fn"
             )
+        if w2_weight._interleaved_fc13:
+            raise ValueError("an interleaved PreparedBf16Weight cannot be used as W2")
+        interleaved_fc13 = w13_weight._interleaved_fc13
+        if interleaved_fc13 and (
+            context.config.activation == "situ_glu"
+            or options.swiglu_clip_stats_out_3 is not None
+        ):
+            # TODO: interleaved W13 with SiTU-GLU raises here. The BF16 dispatch kernel
+            # doesn't pass the situ_glu arguments to the interleaved epilogue, whose
+            # one-thread path already supports them. Bitwise equality with the standalone
+            # SiTU kernel is unchecked. Needed before should_fuse_bf16_swiglu returns True
+            # for SiTU-GLU.
+            raise ValueError(
+                "interleaved W13 supports SwiGLU without clip statistics: "
+                f"activation={context.config.activation}, clip statistics="
+                f"{options.swiglu_clip_stats_out_3 is not None}"
+            )
         # From here on, every BF16 path (registered or eager) takes these flat
-        # views with block_major_weights=True. Only the kernels read their bytes.
+        # views with the layout flags. Only the kernels read their bytes.
         w13_weight = _flat_block_major_view(w13_weight)
         w2_weight = _flat_block_major_view(w2_weight)
+    else:
+        interleaved_fc13 = False
     prepared = isinstance(w13_weight, PreparedWeight) or isinstance(
         w2_weight, PreparedWeight
     )
@@ -4202,6 +4236,7 @@ def routed_experts(  # noqa: C901
             options,
             save_for_backward,
             block_major_weights,
+            interleaved_fc13,
         )
     rmsnorm_args = _registered_rmsnorm_args(postprocess)
     if save_for_backward:
@@ -4249,6 +4284,7 @@ def routed_experts(  # noqa: C901
         options.swiglu_clip_limit,
         options.validate_expert_ids,
         block_major_weights,
+        interleaved_fc13,
         context.context_id,
     )
 
@@ -4256,6 +4292,7 @@ def routed_experts(  # noqa: C901
 def prepare_bf16_block_major_weight(
     weight: torch.Tensor,
     *,
+    fuse_swiglu: bool = False,
     out: PreparedBf16Weight | None = None,
     out_expert_start: int | None = None,
 ) -> PreparedBf16Weight:
@@ -4266,6 +4303,13 @@ def prepare_bf16_block_major_weight(
 
         row-major weight:   r0[0:64] r0[64:128] r1[0:64] r1[64:128] ...
         block_major_data:   r0[0:64] r1[0:64] ... r(N-1)[0:64] r0[64:128] r1[64:128] ...
+
+    With ``fuse_swiglu`` (W13 only), the rows are first reordered in gate/up
+    groups of 16, so the dispatch GEMM writes the SwiGLU output itself. MXFP8
+    Mega interleaves in groups of 8 for the same purpose::
+
+        natural:      g0..g(F-1) u0..u(F-1)
+        interleaved:  g0..g15 u0..u15 g16..g31 u16..u31 ...
 
     Example::
 
@@ -4281,8 +4325,11 @@ def prepare_bf16_block_major_weight(
         weight: Contiguous BF16 expert weight ``[E, N, K]``: ``[E, 2F, D]`` for
             W13, ``[E, D, F]`` for W2. K must be a multiple of 64. The caller
             keeps or frees it. The result does not alias it.
-        out: A prepared weight with the same layout and device to refill in place.
-            It holds the same experts as ``weight``, or more with ``out_expert_start``.
+        fuse_swiglu: Interleave W13's gate and up rows (N a multiple of 32).
+            :func:`should_fuse_bf16_swiglu` says when it pays.
+        out: A prepared weight with the same layout, device and ``fuse_swiglu`` to
+            refill in place. It holds the same experts as ``weight``, or more with
+            ``out_expert_start``.
         out_expert_start: Refill only ``out``'s experts ``[out_expert_start,
             out_expert_start + E)`` with ``weight``'s E experts. ``out`` may then
             hold more experts than ``weight``. Needs ``out``.
@@ -4293,24 +4340,28 @@ def prepare_bf16_block_major_weight(
 
     Raises:
         ValueError: If ``weight`` is not a contiguous 3-D BF16 tensor with K a
-            multiple of 64, ``out`` holds another shape or device,
-            ``out_expert_start`` puts experts outside ``out``, or
-            ``out_expert_start`` comes without ``out``.
+            multiple of 64 (and N of 32 with ``fuse_swiglu``), ``out`` holds
+            another shape, device or interleave, ``out_expert_start`` puts experts
+            outside ``out``, or ``out_expert_start`` comes without ``out``.
     """
+    group = NATIVE_SWIZZLE_GROUP_SIZE
     if (
         weight.ndim != 3
         or not weight.is_contiguous()
         or weight.dtype != torch.bfloat16
         or weight.shape[2] % BLOCK_MAJOR_K != 0
+        or (fuse_swiglu and weight.shape[1] % (2 * group) != 0)
     ):
         raise ValueError(
             "prepare_bf16_block_major_weight needs a contiguous BF16 [E, N, K] "
-            f"weight with K a multiple of {BLOCK_MAJOR_K}: got shape "
-            f"{tuple(weight.shape)}, dtype {weight.dtype}, contiguous "
-            f"{weight.is_contiguous()}"
+            f"weight with K a multiple of {BLOCK_MAJOR_K} (and N of {2 * group} "
+            f"with fuse_swiglu): got shape {tuple(weight.shape)}, dtype "
+            f"{weight.dtype}, contiguous {weight.is_contiguous()}, fuse_swiglu "
+            f"{fuse_swiglu}"
         )
     num_experts, num_rows, k = weight.shape
-    block_major_shape = (num_experts, k // BLOCK_MAJOR_K, num_rows, BLOCK_MAJOR_K)
+    k_blocks = k // BLOCK_MAJOR_K
+    block_major_shape = (num_experts, k_blocks, num_rows, BLOCK_MAJOR_K)
     expert_start = 0 if out_expert_start is None else out_expert_start
     if out is None:
         if out_expert_start is not None:
@@ -4318,7 +4369,8 @@ def prepare_bf16_block_major_weight(
                 f"out_expert_start={out_expert_start} needs out, the weight to refill"
             )
         out = PreparedBf16Weight._create(
-            block_major_data=weight.new_empty(block_major_shape)
+            block_major_data=weight.new_empty(block_major_shape),
+            interleaved_fc13=fuse_swiglu,
         )
     elif (
         out.block_major_data.shape[1:] != block_major_shape[1:]
@@ -4327,22 +4379,68 @@ def prepare_bf16_block_major_weight(
         or not 0 <= expert_start <= out.block_major_data.shape[0] - num_experts
         or out.block_major_data.dtype != weight.dtype
         or out.block_major_data.device != weight.device
+        or out._interleaved_fc13 != fuse_swiglu
     ):
+        slice_hint = (
+            " To refill a slice of out's experts, pass out_expert_start."
+            if out_expert_start is None and out.block_major_data.shape[0] != num_experts
+            else ""
+        )
         raise ValueError(
             f"out holds {out.block_major_data.dtype} shape "
-            f"{tuple(out.block_major_data.shape)} on {out.block_major_data.device}, "
-            f"but the weight needs {weight.dtype} {block_major_shape} on "
-            f"{weight.device} at out's experts "
-            f"[{expert_start}, {expert_start + num_experts}). To refill a slice of "
-            "out's experts, pass out_expert_start."
+            f"{tuple(out.block_major_data.shape)} on {out.block_major_data.device} "
+            f"with fuse_swiglu={out._interleaved_fc13}, but the weight needs "
+            f"{weight.dtype} {block_major_shape} on {weight.device} with "
+            f"fuse_swiglu={fuse_swiglu} at out's experts "
+            f"[{expert_start}, {expert_start + num_experts}).{slice_hint}"
         )
+    # The experts of `out` that this call refills.
+    out_experts = out.block_major_data[expert_start : expert_start + num_experts]
+    if fuse_swiglu:
+        # [E, (gate | up), F/16, 16, K/64, 64] -> [E, K/64, F/16, (gate | up), 16, 64]
+        source = weight.view(
+            num_experts, 2, num_rows // (2 * group), group, k_blocks, BLOCK_MAJOR_K
+        ).permute(0, 4, 2, 1, 3, 5)
+        destination = out_experts.view(
+            num_experts, k_blocks, num_rows // (2 * group), 2, group, BLOCK_MAJOR_K
+        )
+    else:
+        source = weight.view(num_experts, num_rows, k_blocks, BLOCK_MAJOR_K).permute(
+            0, 2, 1, 3
+        )
+        destination = out_experts
     with torch.no_grad():
-        out.block_major_data[expert_start : expert_start + num_experts].copy_(
-            weight.view(
-                num_experts, num_rows, k // BLOCK_MAJOR_K, BLOCK_MAJOR_K
-            ).permute(0, 2, 1, 3)
-        )
+        destination.copy_(source)
     return out
+
+
+def should_fuse_bf16_swiglu(
+    hidden_dim: int,
+    activation: Literal["swiglu", "swiglu_clamped", "situ_glu"],
+) -> bool:
+    """Whether BF16 inference should interleave W13 so the dispatch epilogue computes SwiGLU.
+
+    Args:
+        hidden_dim: Model hidden size D, which is W13's K.
+        activation: ``Config.activation``. Only "swiglu" and "swiglu_clamped" can fuse.
+
+    Example::
+
+        should_fuse_bf16_swiglu(7168, "swiglu")          # -> True
+        should_fuse_bf16_swiglu(4096, "swiglu_clamped")  # -> True
+        should_fuse_bf16_swiglu(2048, "swiglu")          # -> False
+        should_fuse_bf16_swiglu(7168, "situ_glu")        # -> False (not supported)
+    """
+    # hidden_dim is W13's K. It sets how much mainloop work per tile hides the fused
+    # epilogue, and the intermediate size doesn't change that ratio. Forced on at
+    # hidden 2048 (intermediate 512), the fused epilogue was 3-14% slower on the
+    # 128-row tile cells at EP 4 (512 decode tokens per GPU, 1024-token prefill).
+    # At hidden 4096 and 7168 it was 2.5-5.8% faster at 8192-token prefill.
+    # TODO: find why hidden size 2048 loses on 128-row tiles (maybe the epilogue
+    # doesn't overlap the next tile's MMAs), and key the rule on that cause. Hidden
+    # 2048 models could then fuse where it pays. It waits for a per-tile kernel
+    # profile.
+    return activation in ("swiglu", "swiglu_clamped") and hidden_dim >= 4096
 
 
 def _flat_block_major_view(weight: PreparedBf16Weight) -> torch.Tensor:

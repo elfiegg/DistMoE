@@ -708,6 +708,15 @@ dist_moe.prepare_bf16_block_major_weight(new_w13_EFD[8:16], out=w13, out_expert_
 
 See [the BF16 kernel design](docs/bf16_kernel_design.md#block-major-weights).
 
+W13 can also interleave its gate and up rows so the dispatch GEMM writes the
+SwiGLU output itself. `should_fuse_bf16_swiglu` says when that pays: a hidden
+size of 4096 or more. SiTU-GLU and clip statistics are not supported with it:
+
+```python
+fuse = dist_moe.should_fuse_bf16_swiglu(hidden_dim, "swiglu")
+w13 = dist_moe.prepare_bf16_block_major_weight(w13_EFD, fuse_swiglu=fuse)
+```
+
 ### Clip statistics
 
 BF16 execution can rewrite caller-owned SwiGLU counters on every forward. The
@@ -779,6 +788,7 @@ device capacity may use host backing. See [VMM host-backed scratch](docs/vmm.md)
 | [`dist_moe.PreparedWeight`](docs/mxfp8_execution.md) / [`dist_moe.prepare_block_scaled_weight`](docs/mxfp8_execution.md) | Caller-owned block-scaled weight storage and preparation |
 | [`dist_moe.PreparedBf16Weight`](docs/bf16_kernel_design.md#block-major-weights) / [`dist_moe.prepare_bf16_block_major_weight`](docs/bf16_kernel_design.md#block-major-weights) | Caller-owned block-major BF16 inference weight and preparation |
 | [`dist_moe.routed_experts`](docs/bf16_execution.md) | BF16/MXFP8 training or BF16/MXFP8/NVFP4 inference |
+| [`dist_moe.should_fuse_bf16_swiglu`](docs/bf16_kernel_design.md#interleaved-w13) | Whether BF16 inference should interleave W13 for the fused SwiGLU epilogue |
 | [`dist_moe.supports_fused_post_expert_rmsnorm`](docs/postprocess.md) | Query fused RMSNorm shape/dtype support |
 
 The API docstrings are authoritative for individual arguments and validation

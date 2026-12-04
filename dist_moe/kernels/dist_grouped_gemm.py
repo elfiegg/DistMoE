@@ -1281,6 +1281,7 @@ def dist_grouped_gemm_fprop_dispatch(
     swiglu_alpha: float = SWIGLU_CLAMP_ALPHA_DEFAULT,
     swiglu_limit: float = SWIGLU_CLAMP_LIMIT_DEFAULT,
     block_major_weights: bool = False,
+    interleaved_fc13: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Distributed grouped GEMM fprop dispatch: gather A from peers, GEMM.
 
@@ -1314,6 +1315,8 @@ def dist_grouped_gemm_fprop_dispatch(
 
     `block_major_weights`: `w` is a flat view of
     `PreparedBf16Weight.block_major_data` (`prepare_bf16_block_major_weight`).
+    With `interleaved_fc13` (W13 rows in gate/up groups of 16), `swiglu_h2` is
+    written and `y` is not.
 
     Returns: (y_out, x_out), or the original (y_offset, x_gathered_offset)
     tensors when activation_buffer is provided.
@@ -1349,7 +1352,7 @@ def dist_grouped_gemm_fprop_dispatch(
         precleared_counter_storage=precleared_counter_storage,
         m_multiple_of=m_multiple_of,
         swiglu_output=swiglu_h2,
-        swiglu_emit_h1=emit_swiglu,
+        swiglu_emit_h1=emit_swiglu and not interleaved_fc13,
         swiglu_fast_math=emit_swiglu and swiglu_fast_math,
         swiglu_clamped=emit_swiglu and swiglu_clamped,
         swiglu_alpha=swiglu_alpha,

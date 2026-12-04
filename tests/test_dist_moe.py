@@ -844,6 +844,29 @@ class DistMoeConfigTest(unittest.TestCase):
                     block_m,
                 )
 
+    def test_bf16_inference_fused_swiglu_dispatch_keeps_two_accumulators(
+        self,
+    ) -> None:
+        """Past 256 rows per expert, the SwiGLU-writing dispatch keeps 2 TMEM buffers.
+
+        With one accumulator, the next tile's MMAs would wait for the slow SwiGLU
+        epilogue. 8192 rows per expert reaches the deep-prefill path.
+        """
+        multiple = dist_grouped_gemm_impl.NATIVE_SWIGLU_EPILOGUE_TILE_N_MULTIPLE
+        for rows_per_expert in (257, 1024, 8192):
+            with self.subTest(rows_per_expert=rows_per_expert):
+                name = dist_grouped_gemm_impl._resolve_dist_grouped_gemm_config(
+                    config=None,
+                    kernel_M=rows_per_expert * 64,
+                    G=64,
+                    problem_type=grouped_gemm_impl._FPROP,
+                    N=8192,
+                    num_sms=148,
+                    epilogue_tile_n_multiple=multiple,
+                )
+                config = grouped_gemm_config_impl.GROUPED_GEMM_CONFIGS[name]
+                self.assertGreaterEqual(config["NUM_TMEM_BUFFERS"], 2)
+
     def test_wide_tmem_load_workaround_targets_blackwell(self) -> None:
         """Apply the TMEM-load cap to both Blackwell targets and nothing else."""
         check = grouped_gemm_kernel_impl._tmem_ld_wide_fragment_nvvm_broken
@@ -1138,6 +1161,57 @@ class DistMoeConfigTest(unittest.TestCase):
                 )
         with self.assertRaisesRegex(ValueError, "needs out"):
             dist_moe.prepare_bf16_block_major_weight(weight_ENK, out_expert_start=0)
+
+    def test_bf16_interleaved_w13_preparation_and_policy(self) -> None:
+        """fuse_swiglu puts gate/up rows in groups of 16 before the block-major copy.
+
+        A refill must keep the interleave it was built with. Refilling one expert at
+        a time (`out_expert_start`) must give the same bytes as one full prepare.
+        SiTU-GLU never fuses: the dispatch epilogue computes SwiGLU only.
+        """
+        w13_ENK = torch.randn(2, 64, 128, dtype=torch.bfloat16)  # F = 32
+        prepared = dist_moe.prepare_bf16_block_major_weight(w13_ENK, fuse_swiglu=True)
+        # Row order: g0..g15 u0..u15 g16..g31 u16..u31.
+        gate_EFK, up_EFK = w13_ENK.view(2, 2, 32, 128).unbind(1)
+        interleaved_ENK = torch.cat(
+            (gate_EFK[:, :16], up_EFK[:, :16], gate_EFK[:, 16:], up_EFK[:, 16:]), dim=1
+        )
+        torch.testing.assert_close(
+            prepared.block_major_data,
+            dist_moe.prepare_bf16_block_major_weight(interleaved_ENK).block_major_data,
+            rtol=0,
+            atol=0,
+        )
+        chunked = dist_moe.prepare_bf16_block_major_weight(
+            torch.zeros_like(w13_ENK), fuse_swiglu=True
+        )
+        for expert in range(2):
+            dist_moe.prepare_bf16_block_major_weight(
+                w13_ENK[expert : expert + 1],
+                fuse_swiglu=True,
+                out=chunked,
+                out_expert_start=expert,
+            )
+        torch.testing.assert_close(
+            chunked.block_major_data, prepared.block_major_data, rtol=0, atol=0
+        )
+        for fuse_swiglu in (False, True):
+            with (
+                self.subTest(out_fuse_swiglu=not fuse_swiglu),
+                self.assertRaisesRegex(ValueError, "fuse_swiglu"),
+            ):
+                dist_moe.prepare_bf16_block_major_weight(
+                    w13_ENK,
+                    fuse_swiglu=fuse_swiglu,
+                    out=dist_moe.prepare_bf16_block_major_weight(
+                        w13_ENK, fuse_swiglu=not fuse_swiglu
+                    ),
+                )
+        with self.assertRaisesRegex(ValueError, "N of 32"):
+            dist_moe.prepare_bf16_block_major_weight(
+                torch.randn(2, 48, 128, dtype=torch.bfloat16), fuse_swiglu=True
+            )
+        self.assertFalse(dist_moe.should_fuse_bf16_swiglu(7168, "situ_glu"))
 
     def test_mxfp8_weight_preparation_supports_fake_tensor_tracing(self) -> None:
         """Fake preparation preserves exact packed shapes and backward ownership.
@@ -4134,6 +4208,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     7.0,
                     False,
                     False,
+                    False,
                     context.context_id,
                 )
 
@@ -4156,6 +4231,7 @@ class DistMoeKernelTest(unittest.TestCase):
                 *storages[1:],
                 None,
                 7.0,
+                False,
                 False,
                 False,
                 context.context_id,
@@ -5592,6 +5668,84 @@ class DistMoeKernelTest(unittest.TestCase):
                 for block_major in (False, True)
             },
         )
+
+    def test_bf16_inference_interleaved_w13_matches_row_major(self) -> None:
+        """The dispatch-epilogue SwiGLU of interleaved W13 is bitwise exact.
+
+        Row-major weights with the standalone SwiGLU vs prepared weights with
+        W13 gate/up rows interleaved (``fuse_swiglu=True``). Cases: swapped
+        decode tiles (auto config), clamped SwiGLU, a Python expert-output
+        callback (the eager path), a 128-row preset and a 2-CTA preset (2-CTA
+        tiles are auto at 2048+ tokens per GPU) with 300 rows per expert, so
+        CTA rank 1 and MMA atom 1 store rows too.
+        """
+        norm_weight_D = torch.randn(256, device="cuda", dtype=torch.bfloat16)
+
+        def eager_rms_norm(h_MD: torch.Tensor) -> torch.Tensor:
+            return F.rms_norm(
+                h_MD.float(), (h_MD.shape[-1],), norm_weight_D.float()
+            ).to(h_MD.dtype)
+
+        for activation, preset, num_tokens, postprocess in (
+            ("swiglu", None, 8, None),
+            ("swiglu_clamped", None, 8, None),
+            ("swiglu", None, 8, eager_rms_norm),
+            ("swiglu", "1cta1mma_bm128_bn128", 8, None),
+            ("swiglu", "2cta2mma_bm512_bn256", 600, None),
+        ):
+            with self.subTest(
+                activation=activation, preset=preset, eager=postprocess is not None
+            ):
+                context, (x, ids, scores), _, w13, w2 = self._create_case(
+                    activation=activation, num_tokens=num_tokens
+                )
+                case_context = dist_moe.create_context(
+                    group=dist.group.WORLD,
+                    config=dataclasses.replace(
+                        context.config, bf16_grouped_gemm_preset=preset
+                    ),
+                )
+                self.addCleanup(case_context.close)
+                options = dist_moe.ExecutionOptions(
+                    experts_output_postprocess=postprocess
+                )
+                with torch.inference_mode():
+                    row_major_TD = dist_moe.routed_experts(
+                        x, ids, scores, w13, w2, case_context, options=options
+                    )
+                    fused_TD = dist_moe.routed_experts(
+                        x,
+                        ids,
+                        scores,
+                        dist_moe.prepare_bf16_block_major_weight(w13, fuse_swiglu=True),
+                        dist_moe.prepare_bf16_block_major_weight(w2),
+                        case_context,
+                        options=options,
+                    )
+                context.close()
+                case_context.close()
+                torch.testing.assert_close(fused_TD, row_major_TD, rtol=0, atol=0)
+
+    def test_bf16_interleaved_w13_rejects_situ_glu_and_w2(self) -> None:
+        """Interleaved W13 runs SwiGLU only, and an interleaved weight cannot be W2."""
+        context, case_a, _, w13, w2 = self._create_case(activation="situ_glu")
+        with self.assertRaisesRegex(ValueError, "activation=situ_glu"):
+            dist_moe.routed_experts(
+                *case_a,
+                dist_moe.prepare_bf16_block_major_weight(w13, fuse_swiglu=True),
+                dist_moe.prepare_bf16_block_major_weight(w2),
+                context,
+            )
+        swiglu_context, swiglu_case, _, w13, w2 = self._create_case(
+            hidden_dim=256, intermediate_dim=256
+        )
+        with self.assertRaisesRegex(ValueError, "cannot be used as W2"):
+            dist_moe.routed_experts(
+                *swiglu_case,
+                dist_moe.prepare_bf16_block_major_weight(w13),
+                dist_moe.prepare_bf16_block_major_weight(w2, fuse_swiglu=True),
+                swiglu_context,
+            )
 
     def test_two_saved_layers_match_reference_without_recompute(self) -> None:
         """Each layer retains its own post-combine state for score gradients."""
