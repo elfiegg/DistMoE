@@ -1965,16 +1965,18 @@ class _Bf16Autograd(torch.autograd.Function):
             validate_buffer_capacity,
         )
         from dist_moe._routing_metadata import (
+            _max_received_rows,
             dist_dispatch_routing,
         )
         from dist_moe._triton_ops import (
             copy_dispatch_to_activation,
-            copy_routing,
             copy_routing_and_dispatch,
             swiglu_fwd,
         )
         from dist_moe.kernels.dist_grouped_gemm import (
             _native_swiglu_fwd_config_is_compatible,
+            activation_buffer_counter_count,
+            allocate_activation_buffer_counter_storage,
             dist_grouped_gemm_fprop_combine,
             dist_grouped_gemm_fprop_dispatch,
         )
@@ -2010,26 +2012,36 @@ class _Bf16Autograd(torch.autograd.Function):
         # 2. Publish routing and activation payloads before deriving peer
         # pointers. Every rank observes both payloads after the same barrier.
         with record_function("dist_moe_preprocess"):
-            if config.inference:
-                copy_routing(
-                    expert_ids=topk_expert_ids_TK,
-                    routing=routing_local_TK,
-                    routing_token_count_1=routing_token_count_1,
-                    num_experts=config.num_experts,
-                    validate_expert_ids=options.validate_expert_ids,
-                )
-                dispatch_local_TD.copy_(x_TD)
-            else:
-                copy_routing_and_dispatch(
-                    x=x_TD,
-                    dispatch=dispatch_local_TD,
-                    expert_ids=topk_expert_ids_TK,
-                    routing=routing_local_TK,
-                    routing_token_count_1=routing_token_count_1,
-                    num_experts=config.num_experts,
-                    validate_expert_ids=options.validate_expert_ids,
-                )
+            copy_routing_and_dispatch(
+                x=x_TD,
+                dispatch=dispatch_local_TD,
+                expert_ids=topk_expert_ids_TK,
+                routing=routing_local_TK,
+                routing_token_count_1=routing_token_count_1,
+                num_experts=config.num_experts,
+                validate_expert_ids=options.validate_expert_ids,
+            )
             _ep_barrier(buffers.dispatch)
+
+        # Routing zeroes the grouped-GEMM counters, so the GEMM launches skip
+        # their own memsets. It zeroes only those this call's tiles can touch, and
+        # swiglu_fwd sizes its grid the same way: at most max_recv_rows rows arrive.
+        num_local_experts = w13_EFD.shape[0]
+        max_recv_rows = _max_received_rows(
+            world_size=dist.get_world_size(context.group),
+            num_tokens=num_local_input_tokens,
+            topk=context.top_k,
+            num_local_experts=num_local_experts,
+        )
+        dispatch_counter_storage = allocate_activation_buffer_counter_storage(
+            activation_buffer=activation_buffer.buffer, w=w13_EFD, is_dispatch=True
+        )
+        combine_counter_storage = allocate_activation_buffer_counter_storage(
+            activation_buffer=activation_buffer.buffer, w=w2_EDF, is_dispatch=False
+        )
+        num_touched_counters = activation_buffer_counter_count(
+            routed_rows=max_recv_rows, num_groups=num_local_experts
+        )
 
         with record_function("dist_moe_routing"):
             assert context.memory_plan is not None
@@ -2042,11 +2054,16 @@ class _Bf16Autograd(torch.autograd.Function):
                 generate_bwd_gather_ptrs=not scratch_only,
                 use_low_latency=config.inference,
                 max_num_recv_tokens=context.memory_plan.total_scratch_capacity_rows,
+                counter_workspaces=(
+                    dispatch_counter_storage[:num_touched_counters],
+                    combine_counter_storage[:num_touched_counters],
+                ),
             )
 
-        num_recv_rows_1 = routing.num_tokens_per_rank[
-            local_rank : local_rank + 1
-        ].clone()
+        num_recv_rows_1 = routing.num_tokens_per_rank[local_rank : local_rank + 1]
+        # Only backward keeps the count past this call.
+        if save_for_backward:
+            num_recv_rows_1 = num_recv_rows_1.clone()
         model_config = _model_config(
             config,
             ep_size=dist.get_world_size(context.group),
@@ -2125,6 +2142,7 @@ class _Bf16Autograd(torch.autograd.Function):
                 swiglu_clamped=config.activation == "swiglu_clamped",
                 swiglu_alpha=config.swiglu_alpha,
                 swiglu_limit=config.swiglu_limit,
+                precleared_counter_storage=dispatch_counter_storage,
             )
             # Clip observation and unsupported explicit presets retain the
             # standalone activation; the native epilogue does not implement
@@ -2145,6 +2163,7 @@ class _Bf16Autograd(torch.autograd.Function):
                     dtype=w2_EDF.dtype,
                     clip_stats_out=options.swiglu_clip_stats_out_3,
                     clip_limit=options.swiglu_clip_limit,
+                    max_rows=max_recv_rows,
                 )
             h3_MD = dist_grouped_gemm_fprop_combine(
                 x=forward_plan.h2_offset,
@@ -2156,6 +2175,7 @@ class _Bf16Autograd(torch.autograd.Function):
                 activation_buffer=activation_buffer.buffer,
                 config=combine_config,
                 estimate_recv_num_tokens=estimated_num_recv_rows,
+                precleared_counter_storage=combine_counter_storage,
             )
             h3_MD = h3_MD.view(-1, context.hidden_dim)[
                 : num_local_input_tokens * context.top_k

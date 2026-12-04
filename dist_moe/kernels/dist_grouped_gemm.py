@@ -300,6 +300,73 @@ def allocate_decode_counter_storage(
     return torch.empty(rows + num_groups + 2, dtype=torch.int32, device=device)
 
 
+# Smallest token tile of any config (BM, or BN when swap-AB puts the tokens on N),
+# so the counters of every activation-buffer launch fit.
+_MIN_ACTIVATION_BUFFER_TOKEN_TILE = min(
+    min(int(config["BLOCK_SIZE_M"]), int(config["BLOCK_SIZE_N"]))
+    for config in GROUPED_GEMM_CONFIGS.values()
+)
+
+
+def _activation_buffer_kernel_m(
+    *, buffer_bytes: int, row_elements: int, itemsize: int
+) -> int:
+    """Return how many rows fit the activation buffer. The launcher and the counter allocation share it.
+
+    dispatch row: input + output elements
+    combine row: input elements
+    """
+    return max(1, buffer_bytes // (row_elements * itemsize))
+
+
+def allocate_activation_buffer_counter_storage(
+    *, activation_buffer: torch.Tensor, w: torch.Tensor, is_dispatch: bool
+) -> torch.Tensor:
+    """Allocate the counters of one activation-buffer FPROP launch. Routing zeroes them.
+
+    Sized for the smallest token tile, so any config fits. ``_counter_workspace_splits``
+    gives two scalar counters plus one per M tile (full row tiles, plus one partial
+    tile per expert):
+        kernel_M 1000, 32-row tiles, 64 experts -> 1 + 1 + (ceil(1000 / 32) + 64) = 98 int32
+
+    Args:
+        activation_buffer: Byte buffer the launch reads and writes.
+        w: Expert weights ``[G, N, K]`` of the launch.
+        is_dispatch: Whether this is the W13 dispatch launch (else W2 combine).
+
+    Returns:
+        Uninitialized int32 counter storage for ``precleared_counter_storage``.
+    """
+    num_groups, out_dim, in_dim = w.shape
+    kernel_m = _activation_buffer_kernel_m(
+        buffer_bytes=activation_buffer.numel(),
+        row_elements=in_dim + out_dim if is_dispatch else in_dim,
+        itemsize=w.element_size(),
+    )
+    splits = _counter_workspace_splits(
+        kernel_m=kernel_m,
+        block_m=_MIN_ACTIVATION_BUFFER_TOKEN_TILE,
+        num_groups=num_groups,
+    )
+    return torch.empty(sum(splits), dtype=torch.int32, device=activation_buffer.device)
+
+
+def activation_buffer_counter_count(*, routed_rows: int, num_groups: int) -> int:
+    """Return how many leading counters a launch over ``routed_rows`` rows can touch.
+
+    A launch uses the two scalar counters and one per M tile of the rows it gets, so
+    routing zeroes only these. The storage itself is sized for the whole buffer:
+        4096 rows, 32-row tiles, 64 experts -> 1 + 1 + (4096 / 32 + 64) = 194
+    """
+    return sum(
+        _counter_workspace_splits(
+            kernel_m=routed_rows,
+            block_m=_MIN_ACTIVATION_BUFFER_TOKEN_TILE,
+            num_groups=num_groups,
+        )
+    )
+
+
 def _native_mega_counter_storage_splits(
     *,
     rows: int,
@@ -569,8 +636,11 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
             gathered_offset_t = x_gathered
             # Kernel-M upper bound from buffer capacity; split_sizes
             # drives actual writes.
-            buffer_bytes = activation_buffer.numel()
-            max_GM = max(1, buffer_bytes // ((in_dim + out_dim) * ab_itemsize))
+            max_GM = _activation_buffer_kernel_m(
+                buffer_bytes=activation_buffer.numel(),
+                row_elements=in_dim + out_dim,
+                itemsize=ab_itemsize,
+            )
             kernel_M = max_GM
             # Typed views at offset 0; pointer is ignored at runtime
             # (descriptor is patched), shape/strides are honored.
@@ -602,8 +672,11 @@ def _fused_dist_grouped_gemm_impl(  # noqa: C901
                 "x must be int64[1] offset tensor in activation_buffer mode"
             )
             input_offset_t = x
-            buffer_bytes = activation_buffer.numel()
-            max_M = max(1, buffer_bytes // (in_dim * ab_itemsize))
+            max_M = _activation_buffer_kernel_m(
+                buffer_bytes=activation_buffer.numel(),
+                row_elements=in_dim,
+                itemsize=ab_itemsize,
+            )
             kernel_M = max_M
             a_input = activation_buffer.view(ab_dtype)[: max_M * in_dim].view(
                 max_M, in_dim
@@ -1195,6 +1268,10 @@ def dist_grouped_gemm_fprop_dispatch(
     never silently substitutes another variant. Weight and expert-output
     processing remain outside this boundary.
 
+    `precleared_counter_storage`, when given, holds int32 counters the caller
+    zeroed before this launch (`allocate_activation_buffer_counter_storage`).
+    The launch then skips its own memset.
+
     Returns: (y_out, x_out), or the original (y_offset, x_gathered_offset)
     tensors when activation_buffer is provided.
     """
@@ -1520,6 +1597,8 @@ def dist_grouped_gemm_fprop_combine(
     When `activation_buffer` is provided, `x` is an int64[1] byte-offset
     tensor; kernel patches its A-tensor TMA descriptor at runtime.
     Addresses must be 128-byte aligned.
+
+    `precleared_counter_storage` follows the dispatch launch's contract.
 
     The caller owns all peer synchronization.
     """

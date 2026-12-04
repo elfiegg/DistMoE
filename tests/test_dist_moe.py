@@ -4708,17 +4708,22 @@ class DistMoeKernelTest(unittest.TestCase):
                 self._assert_planner_reset(activation_buffer)
 
     def test_inference_cuda_graphs_replay_bounded_shapes(self) -> None:
-        """One context backs fixed CUDA graphs at multiple bounded T values."""
+        """One context backs fixed CUDA graphs at multiple bounded T values.
+
+        Expert-ID validation is on, so the fused publisher must accept the
+        padded token's -1 routes.
+        """
         context, case_a, case_b, w13, w2 = self._create_case()
         padded_case = tuple(tensor.clone() for tensor in case_b)
         padded_case[1][-1] = -1
         padded_case[2][-1] = 0
+        options = dist_moe.ExecutionOptions(validate_expert_ids=True)
         captures = []
         for num_tokens in (4, 8):
             static_inputs = tuple(
                 tensor[:num_tokens].contiguous().clone() for tensor in case_a
             )
-            dist_moe.routed_experts(*static_inputs, w13, w2, context)
+            dist_moe.routed_experts(*static_inputs, w13, w2, context, options=options)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -4727,6 +4732,7 @@ class DistMoeKernelTest(unittest.TestCase):
                     w13,
                     w2,
                     context,
+                    options=options,
                 )
             captures.append((num_tokens, static_inputs, graph, captured_output))
 

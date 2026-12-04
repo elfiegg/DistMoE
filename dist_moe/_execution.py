@@ -134,9 +134,10 @@ class ExecutionOptions:
             exposes that mutated destination, so WGRAD is not returned to
             autograd.
         validate_expert_ids: Whether routing publication checks every expert ID
-            is in ``[-1, num_experts)`` before routing. Training folds the check
-            into fused publication; inference performs an opt-in device check
-            before native publication. Violations device-trap.
+            is in ``[-1, num_experts)`` before routing. Training and BF16
+            inference fold the check into fused publication. Block-scaled
+            inference performs an opt-in device check before native
+            publication. Violations device-trap.
         zero_out_padded_callback_inputs: Whether invalid route rows are zeroed
             before Python postprocess and observer callbacks. This is required
             when callbacks coexist with ``-1`` routes unless the caller
