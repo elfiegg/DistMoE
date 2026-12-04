@@ -61,6 +61,7 @@ from dist_moe.formats import (
 )
 from dist_moe.kernels import (
     blockscaled_config as blockscaled_config_impl,
+    chunked_mega_blockscaled_grouped_gemm as chunked_mega_impl,
     config as grouped_gemm_config_impl,
     dist_grouped_gemm as dist_grouped_gemm_impl,
     grouped_gemm as grouped_gemm_impl,
@@ -5811,6 +5812,94 @@ class DistMoeTwoRankTest(unittest.TestCase):
                     reference_postprocess_fn=reference_rmsnorm,
                     accumulate_execution=inplace_wgrad_accum,
                 )
+
+    @with_comms
+    def test_mxfp8_mega_prefill_schedule_ignores_scratch_capacity_factor(self) -> None:
+        """A larger scratch capacity factor, a memory setting, keeps the Mega schedule.
+
+        12288 tokens per rank at top-2 route 3072 rows to each of the 8 experts on
+        a rank: 6 chunks of 512 rows. The receive capacity grows with the factor:
+
+            factor 1: 3200 rows (6.25 chunks)    cross-group lead window on
+            factor 2: 6272 rows (12.25 chunks)   the same window, bit-equal output
+        """
+        rank = dist.get_rank()
+        device = torch.device("cuda", rank)
+        num_tokens, hidden_dim, intermediate_dim = 12288, 2048, 512
+        num_experts, top_k = 16, 2
+        num_local_experts = num_experts // self.world_size
+        # Every expert gets the same number of rows from each rank.
+        ids = (
+            torch.arange(num_tokens * top_k, device=device).view(num_tokens, top_k)
+            + rank
+        ) % num_experts
+        torch.manual_seed(1000 + rank)
+        x = torch.randn(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+        scores = torch.rand(num_tokens, top_k, device=device)
+        torch.manual_seed(0)
+        w13 = torch.randn(
+            num_experts,
+            2 * intermediate_dim,
+            hidden_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(hidden_dim**-0.5)
+        w2 = torch.randn(
+            num_experts,
+            hidden_dim,
+            intermediate_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        ).mul_(intermediate_dim**-0.5)
+        local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+        policy = dist_moe.BlockScaledConfig(pipeline="mega")
+        weights = (
+            dist_moe.prepare_block_scaled_weight(
+                w13[local_experts].contiguous(),
+                policy,
+                inference=True,
+                fuse_swiglu=True,
+            ),
+            dist_moe.prepare_block_scaled_weight(
+                w2[local_experts].contiguous(), policy, inference=True
+            ),
+        )
+        get_kernel = chunked_mega_impl._get_chunked_kernel
+        lead_chunks, outputs = [], []
+
+        def record_kernel(*args, **kwargs):
+            kernel = get_kernel(*args, **kwargs)
+            lead_chunks.append(kernel.GLOBAL_LEAD_CHUNKS)
+            return kernel
+
+        for factor in (1.0, 2.0):
+            context = dist_moe.create_context(
+                group=dist.group.WORLD,
+                config=dist_moe.Config(
+                    max_num_local_input_tokens=num_tokens,
+                    hidden_dim=hidden_dim,
+                    intermediate_dim=intermediate_dim,
+                    top_k=top_k,
+                    num_experts=num_experts,
+                    max_moe_layers_per_activation_slot=1,
+                    device_scratch_capacity_factor=factor,
+                    num_activation_slots=0,
+                    inference=True,
+                    block_scaled=policy,
+                ),
+            )
+            with (
+                mock.patch.object(
+                    chunked_mega_impl, "_get_chunked_kernel", record_kernel
+                ),
+                torch.no_grad(),
+            ):
+                outputs.append(
+                    dist_moe.routed_experts(x, ids, scores, *weights, context)
+                )
+        self.assertGreater(lead_chunks[0], 0)
+        self.assertEqual(lead_chunks[-1], lead_chunks[0])
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
 
     @with_comms
     def test_mxfp8_mega_forward_and_backward_exercise_peer_paths(self) -> None:

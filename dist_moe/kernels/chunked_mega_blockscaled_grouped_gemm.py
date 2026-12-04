@@ -1960,7 +1960,15 @@ def chunked_mega_blockscaled_grouped_gemm_fprop_swiglu_fwd(  # noqa: C901
         # measured 3.2-6.7% faster on EP8-EP64. When the activation ring is
         # on, the window must stay strictly inside the ring extent for the
         # slot-reuse handshake to stay deadlock-free.
-        avg_chunks_per_group = rows / max(groups, 1) / chunk_rows
+        # Count chunks from the routed-row estimate when there is one. `rows` is
+        # the padded receive capacity, about the scratch capacity factor times the
+        # routed rows: at factor 4 it would turn the window off above 2 routed
+        # chunks per group.
+        avg_chunks_per_group = (
+            routed_chunks_per_group
+            if routed_chunks_per_group is not None
+            else rows / max(groups, 1) / chunk_rows
+        )
         nvfp4_short_groups = (
             format is NVFP4
             and routed_prefill
