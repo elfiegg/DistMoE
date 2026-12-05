@@ -320,15 +320,20 @@ def _triton_decode_dispatch_routing(
     scatter_addrs = (
         scatter_buffer_addr + slot_offsets.to(tl.int64) * scatter_stride_bytes
     )
+    stores_in_table = routes_to_local_expert
+    if has_max_num_recv_tokens:
+        # The pointer tables may hold only `max_num_recv_tokens` rows, and the
+        # capacity trap above is not ordered before these stores.
+        stores_in_table = stores_in_table & (output_rows < max_num_recv_tokens)
     tl.store(
         fwd_gather_ptrs_ptr + output_rows,
         fwd_gather_addrs,
-        mask=routes_to_local_expert,
+        mask=stores_in_table,
     )
     tl.store(
         scatter_ptrs_ptr + output_rows,
         scatter_addrs,
-        mask=routes_to_local_expert,
+        mask=stores_in_table,
     )
 
 

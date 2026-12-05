@@ -324,6 +324,32 @@ def _all_gather_cat(tensor: torch.Tensor) -> torch.Tensor:
     return torch.cat(gathered)
 
 
+def _saved_int64_vector_lengths(output: torch.Tensor) -> list[int]:
+    """Return the lengths of one-dimensional int64 tensors saved for backward.
+
+    Args:
+        output: Result of a differentiable ``dist_moe.routed_experts`` call.
+
+    Returns:
+        Lengths of every saved 1-D int64 tensor reachable from ``output``.
+    """
+    lengths, seen, stack = [], set(), [output.grad_fn]
+    while stack:
+        node = stack.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        for saved in getattr(node, "saved_tensors", ()) or ():
+            if (
+                isinstance(saved, torch.Tensor)
+                and saved.dtype == torch.int64
+                and saved.dim() == 1
+            ):
+                lengths.append(saved.numel())
+        stack.extend(next_node for next_node, _ in node.next_functions)
+    return lengths
+
+
 def _blockscaled_tolerance(
     format: dist_moe.BlockScaledFormat,
     direction: str,
@@ -2416,6 +2442,113 @@ class DistMoeKernelTest(unittest.TestCase):
                 tuple(tensor.shape) for tensor in state_tensors
             ]
         self.assertEqual(state_shapes["fake"], state_shapes["real"])
+
+    def test_decode_routing_clear_stays_inside_ceiling_sized_tables(self) -> None:
+        """A receive ceiling shortens the decode tables; the clear stays in them.
+
+        With a ceiling below the topology worst case, the decode pointer tables
+        have exactly the ceiling's length. Each table is then replaced by a view
+        into a longer sentinel-filled row, so a store past its end shows up as
+        a changed sentinel: the clear must zero every table row and change
+        nothing after it. Without a ceiling the tables keep the worst case.
+        Equality is exact.
+        """
+        world_size, num_tokens, topk, num_experts, m_multiple_of = 2, 4, 8, 16, 16
+        worst_case = routing_metadata_impl._routing_ptrs_size(
+            world_size=world_size,
+            num_tokens=num_tokens,
+            topk=topk,
+            num_local_experts=num_experts // world_size,
+            m_multiple_of=m_multiple_of,
+        )
+        sentinel = -7
+        for ceiling in (worst_case // 2, None):
+            with self.subTest(ceiling=ceiling, worst_case=worst_case):
+                prepared = routing_metadata_impl._allocate_prepared_decode_routing(
+                    routing_buffer=mock.Mock(),
+                    dispatch_buffer=mock.Mock(),
+                    combine_buffer=mock.Mock(),
+                    device=torch.device("cuda"),
+                    local_rank=0,
+                    world_size=world_size,
+                    num_tokens=num_tokens,
+                    topk=topk,
+                    num_experts=num_experts,
+                    dispatch_stride_bytes=0,
+                    scatter_stride_bytes=0,
+                    m_multiple_of=m_multiple_of,
+                    max_num_recv_tokens=ceiling,
+                )
+                table_rows = worst_case if ceiling is None else ceiling
+                self.assertEqual(prepared.output.fwd_gather_ptrs.numel(), table_rows)
+                self.assertEqual(prepared.output.scatter_ptrs.numel(), table_rows)
+                backing = torch.full(
+                    (2, table_rows + worst_case),
+                    sentinel,
+                    dtype=torch.int64,
+                    device="cuda",
+                )
+                prepared = dataclasses.replace(
+                    prepared,
+                    output=dataclasses.replace(
+                        prepared.output,
+                        fwd_gather_ptrs=backing[0, :table_rows],
+                        scatter_ptrs=backing[1, :table_rows],
+                    ),
+                )
+
+                routing_metadata_impl._clear_prepared_decode_routing(prepared)
+
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, :table_rows],
+                        torch.zeros_like(backing[:, :table_rows]),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        backing[:, table_rows:],
+                        torch.full_like(backing[:, table_rows:], sentinel),
+                    )
+                )
+
+    def test_decode_routing_clear_copies_every_expert_id_past_short_tables(
+        self,
+    ) -> None:
+        """The decode clear publishes every expert ID even when tables are short.
+
+        64 tokens at top-8 is 512 routing slots, and a 128-row receive ceiling
+        makes the pointer tables shorter than that. The clear launch also copies
+        the expert IDs into the routing buffer, so it must cover all 512 slots,
+        not just the table rows. Equality is exact.
+        """
+        world_size, num_tokens, topk, num_experts, ceiling = 2, 64, 8, 16, 128
+        prepared = routing_metadata_impl._allocate_prepared_decode_routing(
+            routing_buffer=mock.Mock(),
+            dispatch_buffer=mock.Mock(),
+            combine_buffer=mock.Mock(),
+            device=torch.device("cuda"),
+            local_rank=0,
+            world_size=world_size,
+            num_tokens=num_tokens,
+            topk=topk,
+            num_experts=num_experts,
+            dispatch_stride_bytes=0,
+            scatter_stride_bytes=0,
+            m_multiple_of=0,
+            max_num_recv_tokens=ceiling,
+        )
+        self.assertEqual(prepared.output.fwd_gather_ptrs.numel(), ceiling)
+        expert_ids = torch.randint(
+            num_experts, (num_tokens, topk), dtype=torch.int32, device="cuda"
+        )
+        routing_output = torch.full_like(expert_ids, -1)
+
+        routing_metadata_impl._clear_prepared_decode_routing(
+            prepared, expert_ids=expert_ids, local_routing_buffer=routing_output
+        )
+
+        self.assertTrue(torch.equal(routing_output, expert_ids))
 
     def test_scratch_only_plan_preserves_activation_stack(self) -> None:
         """A grad-free BF16 plan must not leave state for a nonexistent backward."""
@@ -6214,6 +6347,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
         inference: bool = False,
         fuse_swiglu: bool = False,
         weight_block_size: Literal["1x32", "32x32"] | None = None,
+        skewed_routing: bool = False,
+        device_scratch_capacity_factor: float = 1.0,
     ) -> None:
         """Run one precision through real peer dispatch and combine paths.
 
@@ -6240,6 +6375,11 @@ class DistMoeTwoRankTest(unittest.TestCase):
             inference: Whether to exercise forward-only MXFP8 execution.
             fuse_swiglu: Whether to interleave prepared inference W13.
             weight_block_size: Optional MXFP8 inference quantization grain.
+            skewed_routing: Whether to send 1.5x the balanced rows to rank
+                zero and check that the saved routing pointer tables have
+                receive-capacity length, below the topology worst case.
+            device_scratch_capacity_factor: Receive capacity relative to
+                balanced routing.
         """
         rank = dist.get_rank()
         device = torch.device("cuda", rank)
@@ -6261,6 +6401,18 @@ class DistMoeTwoRankTest(unittest.TestCase):
             (first_expert, (first_expert + num_local_experts) % num_experts),
             dim=1,
         ).to(torch.int64)
+        if skewed_routing:
+            # Half the tokens route both copies to rank zero's experts {0, 1};
+            # the rest alternate (0, 2) and (1, 3). Rank zero receives 384
+            # rows (1.5x balanced), 192 per expert.
+            local_token = torch.arange(num_tokens, device=device)
+            first_expert = torch.where(
+                local_token < num_tokens // 2, 0, local_token % 2
+            )
+            second_expert = torch.where(
+                local_token < num_tokens // 2, 1, first_expert + num_local_experts
+            )
+            ids = torch.stack((first_expert, second_expert), dim=1).to(torch.int64)
         if rank == padding_rank:
             ids.fill_(-1)
 
@@ -6343,12 +6495,13 @@ class DistMoeTwoRankTest(unittest.TestCase):
         if block_scaled is None:
             config = dist_moe.Config(
                 **common_config,
-                device_scratch_capacity_factor=1.0,
+                device_scratch_capacity_factor=device_scratch_capacity_factor,
                 activation_slot_bytes=None,
             )
         else:
             config = dist_moe.Config(
                 **common_config,
+                device_scratch_capacity_factor=device_scratch_capacity_factor,
                 block_scaled=block_scaled,
                 inference=inference,
             )
@@ -6387,6 +6540,36 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 )
             if rank == padding_rank:
                 self.assertEqual(torch.count_nonzero(actual).item(), 0)
+            if skewed_routing:
+                assert context.memory_plan is not None
+                capacity = context.memory_plan.total_scratch_capacity_rows
+                m_multiple_of = 0 if block_scaled is None else 128
+                worst_case = routing_metadata_impl._routing_ptrs_size(
+                    world_size=self.world_size,
+                    num_tokens=num_tokens,
+                    topk=top_k,
+                    num_local_experts=num_local_experts,
+                    m_multiple_of=m_multiple_of,
+                )
+                rank_zero_rows = torch.bincount(
+                    _all_gather_cat(ids).flatten(), minlength=num_experts
+                )[:num_local_experts]
+                if m_multiple_of:
+                    rank_zero_rows = (
+                        torch.div(
+                            rank_zero_rows + m_multiple_of - 1,
+                            m_multiple_of,
+                            rounding_mode="floor",
+                        )
+                        * m_multiple_of
+                    )
+                # Rank zero fills every pointer entry, and the three saved
+                # tables have capacity length rather than worst-case length.
+                self.assertEqual(int(rank_zero_rows.sum()), capacity)
+                self.assertLess(capacity, worst_case)
+                saved_lengths = _saved_int64_vector_lengths(actual)
+                self.assertEqual(saved_lengths.count(capacity), 3, saved_lengths)
+                self.assertNotIn(worst_case, saved_lengths)
 
             global_actual = _all_gather_cat(actual.detach())
             global_x = _all_gather_cat(x.detach()).requires_grad_()
@@ -6828,6 +7011,24 @@ class DistMoeTwoRankTest(unittest.TestCase):
                 self._run_two_rank_numerics(
                     block_scaled,
                     padding_rank=1,
+                )
+
+    @with_comms
+    def test_skewed_routing_fills_receive_capacity(self) -> None:
+        """Fill rank zero's receive capacity exactly and match the reference.
+
+        Routing pointer tables saved for backward are sized to the receive
+        capacity, not the topology worst case. Rank zero receives 1.5x the
+        balanced rows with a 1.5 capacity factor, so BF16 uses all 384
+        pointer entries and MXFP8 all 512 padded entries (worst cases 512
+        and 768). Output and gradients use the standard reference tolerances.
+        """
+        for block_scaled in (None, dist_moe.BlockScaledConfig()):
+            with self.subTest(block_scaled=block_scaled is not None):
+                self._run_two_rank_numerics(
+                    block_scaled,
+                    skewed_routing=True,
+                    device_scratch_capacity_factor=1.5,
                 )
 
     @with_comms

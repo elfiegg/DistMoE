@@ -21,6 +21,7 @@ from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 from . import _blockscaled_ops as dist_bs_gemm
 from ._activation_buffer import (
+    _plan_max_recv_tokens,
     ActivationBuffer,
     BLOCKSCALED_DISPATCH_ROW_ALIGNMENT_BYTES,
     BlockscaledForwardPlan,
@@ -74,7 +75,6 @@ from ._postprocess import (
 )
 from ._quantization import quantize_for_format
 from ._routing_metadata import (
-    _routing_ptrs_size,
     dist_dispatch_routing,
 )
 from ._triton_ops import (
@@ -1186,36 +1186,59 @@ def _routing_m_multiple(
     return dist_bs_gemm.DEFAULT_M_MULTIPLE_OF
 
 
-def _async_max_num_recv_tokens(
+def _scratch_imbalance_factor(
+    activation_buffer: ActivationBuffer, default_factor: float
+) -> float:
+    """Return the receive imbalance that block-scaled scratch offsets cover.
+
+    Args:
+        activation_buffer: Context activation buffer.
+        default_factor: Configured device scratch capacity factor.
+
+    Returns:
+        The buffer's scratch capacity factor when set, else ``default_factor``.
+    """
+    if activation_buffer.scratch_capacity_factor is None:
+        return default_factor
+    return activation_buffer.scratch_capacity_factor
+
+
+def _async_training_recv_capacity(
     *,
-    blockscaled_training: bool,
-    world_size: int,
+    activation_buffer: ActivationBuffer,
+    default_imbalance_factor: float,
     num_tokens: int,
     topk: int,
     num_local_experts: int,
-    routing_m_multiple: int | None,
-) -> int | None:
-    """Return the topology-capped training receive capacity.
+    world_size: int,
+) -> int:
+    """Return the padded receive-row capacity of block-scaled training.
+
+    Routing traps when a rank receives more padded rows, and the routing
+    pointer tables saved for backward have exactly this length. The real
+    forward and the fake forward metadata must both use this function.
 
     Args:
-        blockscaled_training: Whether fixed activation offsets are required.
-        world_size: Expert-parallel group size.
+        activation_buffer: Context activation buffer.
+        default_imbalance_factor: Configured device scratch capacity factor.
         num_tokens: Local input token count.
         topk: Experts selected per token.
         num_local_experts: Experts owned by one rank.
-        routing_m_multiple: Per-expert padding multiple.
+        world_size: Expert-parallel group size.
 
     Returns:
-        Maximum padded receive rows, or ``None`` for inference.
+        Topology-clamped, row-padded receive capacity.
     """
-    if not blockscaled_training:
-        return None
-    return _routing_ptrs_size(
-        world_size=world_size,
+    return _plan_max_recv_tokens(
         num_tokens=num_tokens,
         topk=topk,
+        imbalance_factor=_scratch_imbalance_factor(
+            activation_buffer, default_imbalance_factor
+        ),
         num_local_experts=num_local_experts,
-        m_multiple_of=0 if routing_m_multiple is None else routing_m_multiple,
+        routing_world_size=world_size,
+        routing_m_multiple_of=dist_bs_gemm.DEFAULT_M_MULTIPLE_OF,
+        max_num_recv_tokens=None,
     )
 
 
@@ -1601,12 +1624,19 @@ class _BlockScaledAutograd(torch.autograd.Function):
         # receive capacity; no host decision depends on the routed row count.
         hidden_dim = x_TD.shape[1]
         routing_m_multiple = _routing_m_multiple(compute, inference_mode=inference_mode)
+        # `_async_training_recv_capacity` sizes the routing ceiling and the fake
+        # forward's saved tables with this multiple.
+        assert inference_mode or (
+            routing_m_multiple == dist_bs_gemm.DEFAULT_M_MULTIPLE_OF
+        ), (
+            f"block-scaled training pads routing to {routing_m_multiple} rows, but "
+            "_async_training_recv_capacity assumes "
+            f"{dist_bs_gemm.DEFAULT_M_MULTIPLE_OF}"
+        )
         routing_world_size = dist.get_world_size(comm_group)
         local_expert_count = w13_compute_EFD.shape[0]
-        scratch_imbalance_factor = (
-            max_imbalance_factor
-            if activation_buffer.scratch_capacity_factor is None
-            else activation_buffer.scratch_capacity_factor
+        scratch_imbalance_factor = _scratch_imbalance_factor(
+            activation_buffer, max_imbalance_factor
         )
         model_config = _async_model_config(
             dtype=x_TD.dtype,
@@ -1623,13 +1653,13 @@ class _BlockScaledAutograd(torch.autograd.Function):
             routing_m_multiple=routing_m_multiple,
             max_num_recv_tokens=blockscaled_cfg.routing_capacity
             if inference_mode
-            else _async_max_num_recv_tokens(
-                blockscaled_training=not inference_mode,
-                world_size=routing_world_size,
+            else _async_training_recv_capacity(
+                activation_buffer=activation_buffer,
+                default_imbalance_factor=max_imbalance_factor,
                 num_tokens=num_tokens,
                 topk=topk,
                 num_local_experts=local_expert_count,
-                routing_m_multiple=routing_m_multiple,
+                world_size=routing_world_size,
             ),
             blockscaled_cfg=blockscaled_cfg,
         )
@@ -3369,12 +3399,15 @@ def _block_scaled_forward_metadata(
     kernel_format = _kernel_block_scaled_format(policy.format)
     world_size = dist.get_world_size(context.group)
     local_experts = w13_EFD.shape[0]
-    pointer_count = _routing_ptrs_size(
-        world_size=world_size,
+    activation_buffer = context.activation_buffer
+    assert activation_buffer is not None
+    pointer_count = _async_training_recv_capacity(
+        activation_buffer=activation_buffer,
+        default_imbalance_factor=context.config.device_scratch_capacity_factor,
         num_tokens=x_TD.shape[0],
         topk=context.top_k,
         num_local_experts=local_experts,
-        m_multiple_of=dist_bs_gemm.DEFAULT_M_MULTIPLE_OF,
+        world_size=world_size,
     )
     integer = topk_expert_ids_TK.new_empty
     w13_qdata, *_ = prepared[:_PREPARED_WEIGHT_OPERAND_COUNT]
@@ -3870,10 +3903,8 @@ def _run_block_scaled_registered_backward(
             intermediate_dim=context.config.intermediate_dim,
             num_tokens=grad_output_TD.shape[0],
             topk=context.top_k,
-            max_imbalance_factor=(
-                context.config.device_scratch_capacity_factor
-                if activation_buffer.scratch_capacity_factor is None
-                else activation_buffer.scratch_capacity_factor
+            max_imbalance_factor=_scratch_imbalance_factor(
+                activation_buffer, context.config.device_scratch_capacity_factor
             ),
             num_moe_layers=context.config.max_moe_layers_per_activation_slot,
             num_local_experts=w13_EFD.shape[0],

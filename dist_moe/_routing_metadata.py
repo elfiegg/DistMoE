@@ -222,7 +222,10 @@ def _routing_ptrs_capacity(
     max_num_recv_tokens: int | None,
     pointer_capacity_multiple_of: int = 1,
 ) -> int:
-    """Return pointer storage covering topology and an optional row ceiling.
+    """Return pointer storage bounded by topology and an optional row ceiling.
+
+    The pointer tables are saved for backward, so they are sized to the
+    smaller of the topology worst case and ``max_num_recv_tokens``.
 
     Args:
         world_size: Expert-parallel group size.
@@ -230,7 +233,8 @@ def _routing_ptrs_capacity(
         topk: Routes per token.
         num_local_experts: Experts owned by this rank.
         m_multiple_of: Per-expert row padding multiple.
-        max_num_recv_tokens: Optional configured receive-row ceiling.
+        max_num_recv_tokens: Optional configured receive-row ceiling. Routing
+            traps on device when padded receive rows exceed it.
         pointer_capacity_multiple_of: Physical allocation row alignment. It
             does not change the logical overflow guard.
 
@@ -246,7 +250,9 @@ def _routing_ptrs_capacity(
     )
     if pointer_capacity_multiple_of <= 0:
         raise ValueError("pointer_capacity_multiple_of must be positive")
-    capacity = max(required, max_num_recv_tokens or 0)
+    capacity = (
+        required if max_num_recv_tokens is None else min(required, max_num_recv_tokens)
+    )
     return (
         (capacity + pointer_capacity_multiple_of - 1)
         // pointer_capacity_multiple_of
@@ -633,6 +639,8 @@ def _clear_prepared_decode_routing(
     )
     clear_size = max(
         ptrs_size,
+        # A receive ceiling can make the tables shorter than the ID copy.
+        prepared.num_tokens * prepared.topk if copy_expert_ids else 0,
         prepared.num_experts,
         prepared.num_local_experts,
         prepared.world_size,

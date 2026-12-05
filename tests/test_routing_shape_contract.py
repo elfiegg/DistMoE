@@ -135,8 +135,14 @@ def _run_mismatched_worker(*, inference: bool) -> None:
     raise AssertionError("unequal peer token counts did not trigger a device trap")
 
 
-def _run_capacity_overflow_worker(*, block_scaled: bool) -> None:
-    """Route every token to rank zero and require the earliest capacity trap."""
+def _run_capacity_overflow_worker(*, block_scaled: bool, inference: bool) -> None:
+    """Route every token to rank zero and require the earliest capacity trap.
+
+    Routing pointer tables are sized to the receive capacity rather than the
+    topology worst case. General routing traps in its own launch before any
+    pointer is written; direct-decode routing traps in the launch that writes
+    the pointers, and masks those stores at the capacity.
+    """
     local_rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", local_rank)
     torch.cuda.set_device(device)
@@ -151,9 +157,9 @@ def _run_capacity_overflow_worker(*, block_scaled: bool) -> None:
         num_experts=dist.get_world_size(),
         max_moe_layers_per_activation_slot=1,
         device_scratch_capacity_factor=0.5,
-        num_activation_slots=0 if block_scaled else 1,
+        num_activation_slots=0 if inference else 1,
         block_scaled=dist_moe.BlockScaledConfig() if block_scaled else None,
-        inference=block_scaled,
+        inference=inference,
     )
     context = dist_moe.create_context(
         group=dist.group.WORLD,
@@ -164,9 +170,9 @@ def _run_capacity_overflow_worker(*, block_scaled: bool) -> None:
         num_tokens=num_tokens,
         hidden_dim=hidden_dim,
         intermediate_dim=intermediate_dim,
-        requires_grad=False,
+        requires_grad=not inference,
     )
-    if block_scaled:
+    if block_scaled and inference:
         assert config.block_scaled is not None
         w13_weight = dist_moe.prepare_block_scaled_weight(
             w13_EFD,
@@ -181,7 +187,7 @@ def _run_capacity_overflow_worker(*, block_scaled: bool) -> None:
     else:
         w13_weight, w2_weight = w13_EFD, w2_EDF
     try:
-        with torch.no_grad():
+        with torch.no_grad() if inference else torch.enable_grad():
             dist_moe.routed_experts(
                 x_TD,
                 topk_expert_ids_TK,
@@ -283,11 +289,24 @@ def test_unequal_peer_token_counts_trap_before_routing(inference: bool) -> None:
 
 @pytest.mark.gpus_needed_4
 @pytest.mark.gb10x
-@pytest.mark.parametrize("block_scaled", (False, True))
+@pytest.mark.parametrize(
+    ("block_scaled", "inference"),
+    ((False, False), (False, True), (True, True), (True, False)),
+)
 def test_scratch_capacity_overflow_traps_before_execution(
     block_scaled: bool,
+    inference: bool,
 ) -> None:
-    """Prove general and direct-decode routing fail with one stable diagnostic."""
+    """Prove over-capacity routing traps with its diagnostic in every mode.
+
+    Cases cover BF16 and block-scaled training (general routing) and BF16 and
+    block-scaled inference (direct-decode routing). Each run must print the
+    capacity diagnostic and fail through the trap rather than an illegal
+    memory access. That does not prove no pointer was written past the
+    receive-capacity-sized tables: a stray write inside a neighbouring
+    allocation does not fault. The bound on those stores comes from the
+    routing kernels themselves.
+    """
     command = [
         sys.executable,
         "-m",
@@ -299,6 +318,7 @@ def test_scratch_capacity_overflow_traps_before_execution(
         "--worker",
         "--capacity-overflow",
         *(["--block-scaled"] if block_scaled else []),
+        *(["--overflow-inference"] if inference else []),
     ]
     completed = subprocess.run(command, capture_output=True, text=True, check=False)
     output = completed.stdout + completed.stderr
@@ -348,6 +368,7 @@ if __name__ == "__main__":
     mode.add_argument("--capacity-overflow", action="store_true")
     mode.add_argument("--invalid-id", type=int)
     parser.add_argument("--block-scaled", action="store_true")
+    parser.add_argument("--overflow-inference", action="store_true")
     args = parser.parse_args()
     if args.invalid_id is not None:
         _run_invalid_expert_id_worker(
@@ -355,6 +376,9 @@ if __name__ == "__main__":
             expert_id=args.invalid_id,
         )
     elif args.capacity_overflow:
-        _run_capacity_overflow_worker(block_scaled=args.block_scaled)
+        _run_capacity_overflow_worker(
+            block_scaled=args.block_scaled,
+            inference=args.overflow_inference,
+        )
     else:
         _run_mismatched_worker(inference=args.inference)
